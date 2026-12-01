@@ -2,9 +2,9 @@
     "Main.js": {
         "SYNO.SDS.OneCBackup.Instance": {
             "type": "app",
-            "version": "1.0.0",
-            "title": "Synology 1C Enterprise Backup",
-            "desc": "Резервное копирование конфигураций 1С",
+            "version": "1.1.0",
+            "title": "Synology 1C Enterprise Backup & Restore",
+            "desc": "Резервное копирование баз 1С",
             "icon": "images/icon_{0}.png",
             "texts": "texts",
             "allowMultiInstance": false,
@@ -14,7 +14,7 @@
         },
         "SYNO.SDS.OneCBackup.Main": {
             "type": "lib",
-            "title": "Synology 1C Enterprise Backup",
+            "title": "Synology 1C Enterprise Backup & Restore",
             "icon": "images/icon_{0}.png",
             "texts": "texts",
             "depend": []

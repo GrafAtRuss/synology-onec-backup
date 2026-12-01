@@ -1,15 +1,15 @@
 <!DOCTYPE html>
-<html class="img-no-display"><head><meta charset="UTF-8"><title>Задание</title>
+<html class="img-no-display"><head><meta charset="UTF-8"><title>Task</title>
 <link href="/webman/help/help.css" rel="stylesheet" type="text/css"></head>
 <body>
-<h1>Создание задания</h1>
+<h1>Create a task</h1>
 <ol>
-<li>Имя, платформа, серверная или файловая база, пользователь и пароль. Кнопка «Проверить подключение» убеждается, что база открывается.</li>
-<li>Папка на NAS, куда кладётся файл конфигурации .cf.</li>
-<li>Дни, время и повтор в течение дня.</li>
-<li>Сколько копий хранить: последние N или Smart Recycle.</li>
+<li><b>Server.</b> Platform, address, ports, user and password. Next signs in.</li>
+<li><b>Database.</b> Pick one infobase from the list.</li>
+<li><b>NAS folder.</b> The .dt file includes configuration and data. The task file is written next to it.</li>
+<li><b>Schedule</b> and <b>rotation</b>.</li>
 </ol>
-<h2>Перенос на другой NAS</h2>
-<p>Кнопка <b>Экспортировать</b> сохраняет задание в файл. На другом NAS с DSM откройте этот пакет и нажмите <b>Импортировать задание</b>. Папку с файлами .cf скопируйте отдельно. На новом NAS заранее загрузите ту же платформу 1С. В файле задания есть пароль базы — храните его как пароль. Импорт на этом же NAS создаёт копию задания.</p>
-<p>Удаление пакета стирает задания и журналы. Лицензия и загруженные платформы сохраняются.</p>
+<p>To move tasks, copy the backup folder to another NAS and press <b>Connect folder</b>. Ready archives are listed in the task file, so restore is available immediately.</p>
+<p><a href="index.html">Overview</a> · <a href="restore.html">Restore</a></p>
+<script src="../nav.js"></script>
 </body></html>

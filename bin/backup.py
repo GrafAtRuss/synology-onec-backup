@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import datetime
+import glob
 import json
 import os
 import re
@@ -46,7 +47,7 @@ def notify(text):
         return
     try:
         subprocess.run(
-            [binary, "@administrators", "Synology 1C Enterprise Backup", text],
+            [binary, "@administrators", "Synology 1C Enterprise Backup & Restore", text],
             timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
@@ -106,13 +107,24 @@ def env_for(binary):
     return env
 
 
+def server_ref(task):
+    host = (task.get("server_host") or "").strip()
+    base = (task.get("ib_name") or "").strip()
+    port = str(task.get("server_port") or "1541").strip()
+    if host and base:
+        if port and port not in ("1541", "0"):
+            return "%s:%s\\%s" % (host, port, base)
+        return "%s\\%s" % (host, base)
+    return (task.get("server") or "").strip()
+
+
 def designer_cmd(task, binary, extra):
     cmd = [binary, "DESIGNER", "/DisableStartupDialogs", "/DisableStartupMessages"]
     kind = task.get("ib_kind") or "server"
     if kind == "file":
         cmd += ["/F", task.get("file_path") or ""]
     else:
-        cmd += ["/S", task.get("server") or ""]
+        cmd += ["/S", server_ref(task)]
     user = task.get("user") or ""
     password = task.get("pass") or ""
     if user:
@@ -128,20 +140,32 @@ def run_designer(cmd, binary, out_path, timeout, on_tick=None):
         os.remove(out_path)
     except OSError:
         pass
-    proc = subprocess.Popen(
-        cmd, cwd=os.path.dirname(binary), env=env_for(binary),
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    started = time.time()
-    while True:
-        code = proc.poll()
-        if on_tick:
-            on_tick(tail_text(out_path))
-        if code is not None:
-            return code, tail_text(out_path)
-        if time.time() - started > timeout:
-            proc.kill()
-            return 124, "Превышено время ожидания платформы 1С"
-        time.sleep(2)
+    err_path = out_path + ".err"
+    err_handle = open(err_path, "wb")
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=os.path.dirname(binary), env=env_for(binary),
+            stdout=subprocess.DEVNULL, stderr=err_handle)
+        started = time.time()
+        while True:
+            code = proc.poll()
+            if on_tick:
+                on_tick(tail_text(out_path))
+            if code is not None:
+                err_handle.flush()
+                return code, combined_text(out_path, err_path)
+            if time.time() - started > timeout:
+                proc.kill()
+                err_handle.flush()
+                return 124, combined_text(out_path, err_path) or "Превышено время ожидания платформы 1С"
+            time.sleep(2)
+    finally:
+        err_handle.close()
+
+
+def combined_text(out_path, err_path):
+    parts = [tail_text(out_path), tail_text(err_path)]
+    return "\n".join(part for part in parts if part).strip()
 
 
 def tail_text(path, limit=4000):
@@ -153,18 +177,30 @@ def tail_text(path, limit=4000):
     return data[-limit:]
 
 
-def bad_log(text):
-    low = (text or "").lower()
-    marks = (
-        "ошибка", "недостаточно прав", "неверное имя", "аутентификац",
-        "не обнаружен", "сервер недоступ", "error", "failed",
-    )
-    return any(mark in low for mark in marks)
+def human_1c(text, code):
+    raw = (text or "").strip()
+    low = raw.lower()
+    lib = re.search(r"(lib[\w.+-]+\.so(?:\.[\d]+)*)", raw)
+    if "loading shared libraries" in low or "cannot open shared object" in low or "error while loading" in low:
+        name = lib.group(1) if lib else "системной библиотеки"
+        return "Платформа 1С не запустилась: на NAS нет %s. Нужен полный дистрибутив Linux (setup-full) той же архитектуры, что и этот NAS." % name
+    if "идентификац" in low or "неверное имя или пароль" in low or "authentication failed" in low or "user name or password" in low:
+        return "Пользователь или пароль базы не подошли."
+    if "информационная база не обнаружена" in low or "infobase not found" in low:
+        return "База с таким именем на сервере не найдена."
+    if "сервер недоступ" in low or "connection refused" in low or "could not connect" in low or "не удалось соединиться" in low:
+        return "Сервер 1С не отвечает. Проверьте адрес и порт информационной базы (обычно 1541)."
+    if code == 124:
+        return "База не ответила за отведённое время."
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if lines:
+        return lines[-1][:400]
+    return "Нет подключения к базе. Проверьте адрес сервера, имя базы, пользователя и пароль."
 
 
 def prefix_of(task):
-    raw = task.get("file_prefix") or ("cfg_" + re.sub(r"[^A-Za-z0-9_-]", "", str(task.get("id") or ""))[:24])
-    return raw or "cfg"
+    raw = task.get("file_prefix") or ("ib_" + re.sub(r"[^A-Za-z0-9_-]", "", str(task.get("id") or ""))[:24])
+    return raw or "ib"
 
 
 def rotate(task, folder):
@@ -174,7 +210,7 @@ def rotate(task, folder):
     files = []
     for name in os.listdir(folder):
         path = os.path.join(folder, name)
-        if name.startswith(prefix) and name.endswith(".cf") and os.path.isfile(path):
+        if name.startswith(prefix) and name.endswith(".dt") and os.path.isfile(path):
             files.append(path)
     files.sort(key=lambda item: os.path.getmtime(item), reverse=True)
     mode = task.get("rot_mode")
@@ -223,10 +259,139 @@ def smart_keep(files):
 def require_platform(task):
     row = plats.get(task.get("platform_id"))
     if not row or not os.path.isfile(row.get("bin") or ""):
-        raise RuntimeError("Платформа 1С не найдена. Откройте «Платформы» и загрузите дистрибутив.")
+        raise RuntimeError("Платформа 1С не найдена. Откройте «Платформы» и загрузите полный дистрибутив Linux.")
     if not row.get("compatible"):
         raise RuntimeError("Выбранная платформа собрана для другого процессора и на этом NAS не запускается.")
     return row["bin"]
+
+
+def rac_binary(v8):
+    path = os.path.join(os.path.dirname(v8), "rac")
+    if os.path.isfile(path) and os.path.getsize(path) > 1000:
+        return path
+    return ""
+
+
+def parse_rac(text):
+    blocks = []
+    current = {}
+    for line in (text or "").splitlines():
+        if not line.strip():
+            if current:
+                blocks.append(current)
+                current = {}
+            continue
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        current[key.strip().lower()] = val.strip().strip('"')
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def run_rac(rac, args, env):
+    try:
+        proc = subprocess.run([rac] + args, capture_output=True, text=True, timeout=45, env=env)
+    except subprocess.TimeoutExpired:
+        return 124, "Сервер 1С не ответил."
+    except OSError as exc:
+        return 1, str(exc)
+    return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+
+
+def list_server_bases(task, binary):
+    rac = rac_binary(binary)
+    if not rac:
+        raise RuntimeError("В этой платформе нет утилиты rac. Загрузите полный дистрибутив Linux (setup-full), а не тонкий клиент.")
+    host = (task.get("server_host") or "").strip()
+    if not host and task.get("server"):
+        host = str(task.get("server")).split("\\")[0].split(":")[0]
+    if not host:
+        raise RuntimeError("Укажите адрес сервера 1С.")
+    agent = str(task.get("cluster_port") or "1540").strip() or "1540"
+    ports = []
+    for port in (agent, "1540", "1545"):
+        if port and port not in ports:
+            ports.append(port)
+    auth = []
+    user = task.get("cluster_user") or ""
+    if user:
+        auth = ["--cluster-user", user, "--cluster-pwd", task.get("cluster_pass") or ""]
+    env = env_for(binary)
+    clusters = []
+    used = agent
+    last = ""
+    for port in ports:
+        _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env)
+        last = text
+        clusters = [block for block in parse_rac(text) if block.get("cluster")]
+        if clusters:
+            used = port
+            break
+    if not clusters:
+        low = (last or "").lower()
+        if "refused" in low or "недоступ" in low or not last:
+            raise RuntimeError("Сервер 1С не отвечает. Проверьте адрес и порт агента кластера (обычно 1540).")
+        if "authentication" in low or "парол" in low or "администратор" in low:
+            raise RuntimeError("Администратор кластера не принят. Укажите его логин и пароль или оставьте поля пустыми, если администратор не задан.")
+        raise RuntimeError("Не удалось получить список баз. Проверьте адрес сервера.")
+    cluster = clusters[0]["cluster"]
+    _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env)
+    bases = []
+    for block in parse_rac(text):
+        if "infobase" not in block:
+            continue
+        name = block.get("name") or ""
+        if not name:
+            continue
+        bases.append({"name": name, "descr": block.get("descr") or "", "path": ""})
+    if not bases:
+        raise RuntimeError("Сервер ответил, но информационных баз в кластере нет.")
+    bases.sort(key=lambda item: item["name"].lower())
+    return bases
+
+
+def scan_file_bases(root):
+    skip = {"@eadir", "#recycle", "@tmp", "lost+found", "#snapshot"}
+    if not root or root in ("/", ""):
+        roots = [path for path in sorted(glob.glob("/volume*")) if os.path.isdir(path) and not os.path.islink(path)]
+    else:
+        roots = [os.path.realpath(root)]
+    found = []
+    for base in roots:
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [name for name in dirnames if name.lower() not in skip and not name.startswith(".")]
+            rel = os.path.relpath(dirpath, base)
+            depth = 0 if rel == "." else rel.count(os.sep) + 1
+            if depth > 6:
+                dirnames[:] = []
+                continue
+            if "1Cv8.1CD" in filenames:
+                found.append({
+                    "name": os.path.basename(dirpath) or dirpath,
+                    "descr": dirpath,
+                    "path": dirpath,
+                })
+                dirnames[:] = []
+                if len(found) >= 300:
+                    break
+        if len(found) >= 300:
+            break
+    found.sort(key=lambda item: item["name"].lower())
+    return found
+
+
+def list_bases(task):
+    binary = require_platform(task)
+    if (task.get("ib_kind") or "server") == "file":
+        rows = scan_file_bases(task.get("file_root") or "")
+        if not rows:
+            raise RuntimeError("На томах NAS нет файловых баз. Нужна папка с файлом 1Cv8.1CD.")
+        return rows
+    return list_server_bases(task, binary)
 
 
 def backup_task(task):
@@ -236,54 +401,147 @@ def backup_task(task):
         raise RuntimeError("Не выбрана папка на NAS")
     os.makedirs(folder, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = "%s_%s.cf" % (prefix_of(task), stamp)
+    filename = "%s_%s.dt" % (prefix_of(task), stamp)
     dest = os.path.join(folder, filename)
     out_path = os.path.join(VAR, "designer-%s.out" % re.sub(r"[^A-Za-z0-9_-]", "_", str(task.get("id") or "x")))
     name = task.get("name") or "Задание"
     set_status(running=True, task_id=task.get("id"), percent=8, phase="start", message="Запуск платформы 1С")
-    log("Выгрузка конфигурации «%s»" % name)
+    log("Выгрузка базы «%s» вместе с данными" % name)
 
     def tick(_text):
-        set_status(running=True, task_id=task.get("id"), percent=45, phase="dump", message="Выгрузка конфигурации «%s»" % name)
+        set_status(running=True, task_id=task.get("id"), percent=45, phase="dump", message="Выгрузка базы «%s» вместе с данными" % name)
 
-    cmd = designer_cmd(task, binary, ["/DumpCfg", dest, "/Out", out_path])
+    cmd = designer_cmd(task, binary, ["/DumpIB", dest, "/Out", out_path])
     code, text = run_designer(cmd, binary, out_path, 14400, tick)
     if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
         if os.path.isfile(dest) and os.path.getsize(dest) < 64:
             os.remove(dest)
-        detail = (text or "").strip().splitlines()
-        last = detail[-1] if detail else ""
-        raise RuntimeError(last or "Платформа 1С не смогла выгрузить конфигурацию")
+        raise RuntimeError(human_1c(text, code) if text or code else "Платформа 1С не смогла выгрузить базу")
     log("Копия сохранена: %s" % dest)
     rotate(task, folder)
-    set_status(running=False, task_id=task.get("id"), percent=100, phase="done", message="Конфигурация сохранена")
+    set_status(running=False, task_id=task.get("id"), percent=100, phase="done", message="База сохранена вместе с данными")
 
 
 def restore_job(job):
     task_id = job.get("task_id") or ""
     use_log(task_id)
     binary = require_platform(job)
-    cf = os.path.realpath(job.get("cf") or "")
-    if not cf.startswith("/volume") or not cf.lower().endswith(".cf") or not os.path.isfile(cf):
-        raise RuntimeError("Выберите файл конфигурации .cf на томе NAS")
+    src = os.path.realpath(job.get("cf") or job.get("dt") or "")
+    if not src.startswith("/volume") or not src.lower().endswith(".dt") or not os.path.isfile(src):
+        raise RuntimeError("Выберите копию базы .dt на томе NAS")
     out_path = os.path.join(VAR, "restore-%s.out" % re.sub(r"[^A-Za-z0-9_-]", "_", str(task_id or "x")))
     name = job.get("name") or "база"
-    set_status(running=True, task_id=task_id, percent=10, phase="restore", message="Загрузка конфигурации «%s»" % name)
-    log("Загрузка конфигурации из %s" % os.path.basename(cf))
+    set_status(running=True, task_id=task_id, percent=10, phase="restore", message="Восстановление базы «%s»" % name)
+    log("Восстановление базы из %s" % os.path.basename(src))
 
     def tick(_text):
-        set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Загрузка конфигурации «%s»" % name)
+        set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Восстановление базы «%s»" % name)
 
-    cmd = designer_cmd(job, binary, ["/LoadCfg", cf, "/UpdateDBCfg", "/Out", out_path])
+    cmd = designer_cmd(job, binary, ["/RestoreIB", src, "/Out", out_path])
     code, text = run_designer(cmd, binary, out_path, 14400, tick)
     if code != 0:
-        detail = (text or "").strip().splitlines()
-        last = detail[-1] if detail else ""
-        raise RuntimeError(last or "Платформа 1С не смогла загрузить конфигурацию")
-    log("Конфигурация загружена")
-    notify("Конфигурация «%s» загружена" % name)
-    set_status(running=False, task_id=task_id, percent=100, phase="done", message="Конфигурация загружена")
-    update_task_result(task_id, "ok", "Конфигурация загружена")
+        raise RuntimeError(human_1c(text, code))
+    log("База восстановлена вместе с данными")
+    notify("База «%s» восстановлена" % name)
+    set_status(running=False, task_id=task_id, percent=100, phase="done", message="База восстановлена")
+    update_task_result(task_id, "ok", "База восстановлена")
+
+
+def book_name(task):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", prefix_of(task))[:40] or "ib"
+    return safe + ".onecbackup.json"
+
+
+def collect_archives(folder, task):
+    rows = []
+    if not folder or not os.path.isdir(folder):
+        return rows
+    prefix = prefix_of(task) + "_"
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return rows
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(".dt")):
+            continue
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        found = re.search(r"_(\d{8})_(\d{6})\.dt$", name)
+        stamp = ""
+        label = name
+        if found:
+            ymd, hms = found.group(1), found.group(2)
+            stamp = ymd + hms
+            label = "%s.%s.%s %s:%s" % (ymd[6:8], ymd[4:6], ymd[0:4], hms[0:2], hms[2:4])
+        rows.append({"file": name, "label": label, "size": os.path.getsize(path), "stamp": stamp})
+    rows.sort(key=lambda item: item.get("stamp") or "", reverse=True)
+    return rows
+
+
+def _task_from_disk(task):
+    tid = str(task.get("id") or "")
+    try:
+        with open(TASKS, encoding="utf-8") as handle:
+            tasks = json.load(handle)
+    except Exception:
+        return dict(task)
+    for item in tasks:
+        if str(item.get("id")) == tid:
+            return item
+    return dict(task)
+
+
+def write_task_book(task):
+    folder = os.path.realpath(task.get("nas_dir") or "")
+    if not folder.startswith("/volume"):
+        return ""
+    fresh = _task_from_disk(task)
+    if not fresh.get("file_prefix"):
+        fresh["file_prefix"] = task.get("file_prefix") or prefix_of(task)
+    if not fresh.get("server") and fresh.get("server_host") and fresh.get("ib_name"):
+        fresh["server"] = server_ref(fresh)
+    os.makedirs(folder, exist_ok=True)
+    payload = {
+        "kind": "synology-onec-backup-task",
+        "version": 2,
+        "task": fresh,
+        "archives": collect_archives(folder, fresh),
+    }
+    dest = os.path.join(folder, book_name(fresh))
+    tmp = dest + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+    os.replace(tmp, dest)
+    log("Файл задания записан рядом с копиями: %s (%s)" % (os.path.basename(dest), len(payload["archives"])))
+    return dest
+
+
+def read_books(folder):
+    folder = os.path.realpath(folder or "")
+    if not folder.startswith("/volume") or not os.path.isdir(folder):
+        return []
+    found = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    for name in names:
+        if not name.endswith(".onecbackup.json"):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("kind") == "synology-onec-backup-task" and isinstance(data.get("task"), dict):
+            found.append(data)
+    return found
+
+
+def _print_json(obj):
+    print(json.dumps(obj, ensure_ascii=False))
 
 
 def main():
@@ -298,10 +556,26 @@ def main():
             restore_job(job)
             return 0
         except Exception as exc:
-            log("Ошибка загрузки конфигурации: %s" % exc)
-            notify("Не удалось загрузить конфигурацию: %s" % exc)
-            update_task_result(task_id, "error", "Не удалось загрузить конфигурацию")
-            set_status(running=False, task_id=task_id, percent=0, phase="error", message="Не удалось загрузить конфигурацию")
+            log("Ошибка восстановления: %s" % exc)
+            notify("Не удалось восстановить базу: %s" % exc)
+            update_task_result(task_id, "error", "Не удалось восстановить базу")
+            set_status(running=False, task_id=task_id, percent=0, phase="error", message="Не удалось восстановить базу")
+            return 1
+        finally:
+            try:
+                os.remove(req)
+            except OSError:
+                pass
+    if len(sys.argv) > 2 and sys.argv[1] == "--bases":
+        req = sys.argv[2]
+        try:
+            with open(req, encoding="utf-8") as handle:
+                task = json.load(handle)
+            rows = list_bases(task)
+            _print_json({"ok": True, "bases": rows})
+            return 0
+        except Exception as exc:
+            _print_json({"ok": False, "msg": str(exc), "bases": []})
             return 1
         finally:
             try:
@@ -310,30 +584,28 @@ def main():
                 pass
     if len(sys.argv) > 2 and sys.argv[1] == "--test":
         req = sys.argv[2]
+        cfg = os.path.join(VAR, "test-dbcfg.cf")
         try:
             with open(req, encoding="utf-8") as handle:
                 task = json.load(handle)
             binary = require_platform(task)
             out_path = os.path.join(VAR, "test-connection.out")
-            cmd = designer_cmd(task, binary, ["/DumpDBCfg", "/Out", out_path])
+            cmd = designer_cmd(task, binary, ["/DumpDBCfg", cfg, "/Out", out_path])
             code, text = run_designer(cmd, binary, out_path, 180)
-            if code != 0:
-                detail = (text or "").strip().splitlines()
-                raise RuntimeError(detail[-1] if detail else "Нет подключения к базе")
-            line = ""
-            for row in (text or "").splitlines():
-                if row.strip():
-                    line = row.strip()
-            print(line or "Подключение есть")
+            ready = os.path.isfile(cfg) and os.path.getsize(cfg) > 32
+            if code != 0 or not ready:
+                raise RuntimeError(human_1c(text, code))
+            print("Подключение к базе есть.")
             return 0
         except Exception as exc:
             print(str(exc))
             return 1
         finally:
-            try:
-                os.remove(req)
-            except OSError:
-                pass
+            for path in (req, cfg):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
     only = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
         with open(TASKS, encoding="utf-8") as handle:
@@ -354,12 +626,20 @@ def main():
         except Exception as exc:
             rc = 1
             log("Ошибка: %s" % exc)
-            notify("Задание «%s»: не удалось сохранить конфигурацию" % name)
+            notify("Задание «%s»: не удалось сохранить базу" % name)
             update_task_result(task.get("id"), "error", "Готово с ошибками")
-            set_status(running=False, task_id=task.get("id"), percent=100, phase="error", message="Не удалось сохранить конфигурацию")
+            set_status(running=False, task_id=task.get("id"), percent=100, phase="error", message="Не удалось сохранить базу")
+            try:
+                write_task_book(task)
+            except Exception:
+                pass
             continue
-        notify("Задание «%s»: конфигурация сохранена" % name)
+        notify("Задание «%s»: база сохранена" % name)
         update_task_result(task.get("id"), "ok", "Готово без ошибок")
+        try:
+            write_task_book(task)
+        except Exception as exc:
+            log("Не удалось записать файл задания рядом с копиями: %s" % exc)
     return rc
 
 

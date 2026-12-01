@@ -16,6 +16,7 @@ from urllib.parse import urlparse, parse_qs
 
 import lic
 import platform as plats
+import backup as jobs
 
 VAR = "/var/packages/OneCBackup/var"
 TARGET = "/var/packages/OneCBackup/target"
@@ -175,7 +176,7 @@ def list_versions(directory, prefix):
     if not directory.startswith("/volume") or not os.path.isdir(directory):
         return {"versions": [], "error": "Папка задания недоступна"}
     safe = re.sub(r"[^A-Za-z0-9_-]", "", prefix or "")
-    rx = re.compile(r"^" + re.escape(safe) + r"_(\d{8})_(\d{6})\.cf$")
+    rx = re.compile(r"^" + re.escape(safe) + r"_(\d{8})_(\d{6})\.dt$")
     versions = []
     try:
         names = os.listdir(directory)
@@ -272,47 +273,69 @@ def masked(task):
 
 
 def import_tasks(data):
-    incoming = []
-    if isinstance(data, dict) and data.get("kind") == "synology-onec-backup-task":
-        if isinstance(data.get("tasks"), list):
-            incoming = [item for item in data["tasks"] if isinstance(item, dict)]
-        elif isinstance(data.get("task"), dict):
-            incoming = [data["task"]]
-    if not incoming:
-        return {"ok": False, "msg": "Файл не является заданием этого пакета. Экспортируйте его кнопкой «Экспортировать»."}
+    folder = os.path.realpath((data or {}).get("dir") or "")
+    found = jobs.read_books(folder)
+    if not found:
+        return {"ok": False, "msg": "В этой папке нет файла задания. Он создаётся сам рядом с копиями .dt, когда задание сохранено."}
     prev = read_tasks()
+    by_key = {}
+    for task in prev:
+        by_key[(task.get("file_prefix") or "", os.path.realpath(task.get("nas_dir") or ""))] = task
     names = {str(task.get("name") or "") for task in prev}
     added = []
-    for index, src in enumerate(incoming):
-        item = dict(src)
-        item["id"] = "%s-%s" % (int(time.time() * 1000), index)
-        item["file_prefix"] = src.get("file_prefix") or ("cfg_" + re.sub(r"[^A-Za-z0-9_-]", "", item["id"])[:24])
-        name = (item.get("name") or "Задание").strip() or "Задание"
-        if name in names:
-            base = name
-            name = base + " (копия)"
-            n = 2
-            while name in names:
-                name = "%s (копия %s)" % (base, n)
-                n += 1
-        names.add(name)
-        item["name"] = name
-        item["last_status"] = ""
-        item["last_run"] = ""
-        item["last_message"] = ""
+    replaced = []
+    ready = 0
+    for book in found:
+        item = dict(book.get("task") or {})
         if not item.get("nas_dir") or not item.get("platform_id"):
-            return {"ok": False, "msg": "В файле нет платформы или папки назначения."}
-        added.append(item)
-    merged = prev + added
+            return {"ok": False, "msg": "В файле задания нет платформы или папки назначения. Сначала загрузите ту же платформу 1С."}
+        item["nas_dir"] = folder
+        key = (item.get("file_prefix") or "", folder)
+        old = by_key.get(key)
+        if old:
+            item["id"] = old.get("id")
+            item["name"] = old.get("name") or item.get("name")
+            replaced.append(item)
+        else:
+            item["id"] = "%s-%s" % (int(time.time() * 1000), len(added))
+            if not item.get("file_prefix"):
+                item["file_prefix"] = "ib_" + re.sub(r"[^A-Za-z0-9_-]", "", item["id"])[:24]
+            name = (item.get("name") or "Задание").strip() or "Задание"
+            if name in names:
+                base = name
+                name = base + " (копия)"
+                n = 2
+                while name in names:
+                    name = "%s (копия %s)" % (base, n)
+                    n += 1
+            names.add(name)
+            item["name"] = name
+            item["last_status"] = ""
+            item["last_run"] = ""
+            item["last_message"] = ""
+            added.append(item)
+        for row in book.get("archives") or []:
+            if os.path.isfile(os.path.join(folder, row.get("file") or "")):
+                ready += 1
+    replaced_ids = {str(task.get("id")) for task in replaced}
+    merged = [task for task in prev if str(task.get("id")) not in replaced_ids]
+    merged.extend(replaced)
+    merged.extend(added)
     allowed, why = lic.allows_task_list(merged, prev)
     if not allowed:
         return {"ok": False, "msg": why}
     write_tasks(merged)
-    if len(added) == 1:
-        msg = "Задание «%s» добавлено. Проверьте платформу и базу на этом NAS." % added[0]["name"]
+    for task in replaced + added:
+        try:
+            jobs.write_task_book(task)
+        except Exception:
+            pass
+    touched = replaced + added
+    if len(touched) == 1:
+        msg = "Задание «%s» подключено. Готовых копий в папке: %s. Их можно восстанавливать сразу." % (touched[0].get("name"), ready)
     else:
-        msg = "Добавлено заданий: %s. Проверьте платформу и базы на этом NAS." % len(added)
-    return {"ok": True, "msg": msg, "id": added[0]["id"], "count": len(added)}
+        msg = "Подключено заданий: %s. Готовых копий: %s." % (len(touched), ready)
+    return {"ok": True, "msg": msg, "id": touched[0].get("id"), "count": len(touched), "archives": ready}
 
 
 class H(BaseHTTPRequestHandler):
@@ -373,21 +396,6 @@ class H(BaseHTTPRequestHandler):
             q = parse_qs(urlparse(self.path).query)
             self._send(200, list_versions((q.get("dir") or [""])[0], (q.get("prefix") or [""])[0]))
             return
-        if path == "/api/export":
-            q = parse_qs(urlparse(self.path).query)
-            task = task_by_id((q.get("id") or [""])[0])
-            if not task:
-                self._send(404, {"ok": False, "error": "Задание не найдено"})
-                return
-            body = json.dumps({"kind": "synology-onec-backup-task", "version": 1, "tasks": [task]}, ensure_ascii=False, indent=2).encode("utf-8")
-            safe = re.sub(r"[^0-9A-Za-z._-]+", "_", task.get("name") or "task").strip("._") or "task"
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="OneCBackup-%s.json"' % safe)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
         if path == "/api/license":
             self._send(200, lic.refresh(False))
             return
@@ -426,12 +434,25 @@ class H(BaseHTTPRequestHandler):
                 if task.get("pass") == "********" and old:
                     task["pass"] = old.get("pass", "")
                 if not task.get("file_prefix"):
-                    task["file_prefix"] = old.get("file_prefix") or ("cfg_" + re.sub(r"[^A-Za-z0-9_-]", "", str(task.get("id") or ""))[:24])
+                    task["file_prefix"] = old.get("file_prefix") or ("ib_" + re.sub(r"[^A-Za-z0-9_-]", "", str(task.get("id") or ""))[:24])
+                if task.get("cluster_pass") == "********" and old:
+                    task["cluster_pass"] = old.get("cluster_pass", "")
+                if task.get("server_host") and task.get("ib_name"):
+                    port = str(task.get("server_port") or "1541")
+                    if port and port not in ("1541", "0"):
+                        task["server"] = "%s:%s\\%s" % (task.get("server_host"), port, task.get("ib_name"))
+                    else:
+                        task["server"] = "%s\\%s" % (task.get("server_host"), task.get("ib_name"))
                 for key in ("last_status", "last_run", "last_message"):
                     if not task.get(key) and old.get(key):
                         task[key] = old.get(key)
                 cleaned.append(task)
             write_tasks(cleaned)
+            for task in cleaned:
+                try:
+                    jobs.write_task_book(task)
+                except Exception as exc:
+                    log("book: %s" % exc)
             self._send(200, {"ok": True})
             return
         if path == "/api/import":
@@ -439,25 +460,29 @@ class H(BaseHTTPRequestHandler):
             return
         if path == "/api/backup":
             subprocess.Popen([os.path.join(TARGET, "bin/backup.sh"), str(data.get("id") or "")], env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
-            self._send(200, {"ok": True, "msg": "Сохранение конфигурации запущено"})
+            self._send(200, {"ok": True, "msg": "Сохранение базы запущено"})
+            return
+        if path == "/api/bases":
+            self._bases(data)
             return
         if path == "/api/test":
             self._test(data)
             return
         if path == "/api/restore":
-            cf = os.path.realpath(data.get("cf") or "")
-            if not cf.startswith("/volume") or not cf.lower().endswith(".cf") or not os.path.isfile(cf):
-                self._send(200, {"ok": False, "msg": "Выберите копию конфигурации"})
+            src = os.path.realpath(data.get("cf") or data.get("dt") or "")
+            if not src.startswith("/volume") or not src.lower().endswith(".dt") or not os.path.isfile(src):
+                self._send(200, {"ok": False, "msg": "Выберите копию базы"})
                 return
             data["pass"] = fill_secret(data, "pass")
+            data["cf"] = src
             if not data.get("platform_id"):
                 self._send(200, {"ok": False, "msg": "Выберите платформу 1С"})
                 return
             req = os.path.join(VAR, "restore-%s.json" % int(time.time()))
             with open(req, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, ensure_ascii=False)
-            subprocess.Popen([sys.executable, os.path.join(TARGET, "bin/backup.py"), "--restore", req], env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
-            self._send(200, {"ok": True, "msg": "Загрузка конфигурации запущена. Ход виден в журнале задания."})
+            subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup.py"), "--restore", req], env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
+            self._send(200, {"ok": True, "msg": "Восстановление запущено. Ход виден в журнале задания."})
             return
         if path == "/api/mkdir":
             self._send(200, make_dir(data.get("path") or "", data.get("name") or ""))
@@ -475,6 +500,38 @@ class H(BaseHTTPRequestHandler):
             return
         self._send(404, {"error": "not found"})
 
+    def _bases(self, data):
+        data = dict(data)
+        data["pass"] = fill_secret(data, "pass")
+        if data.get("cluster_user"):
+            data["cluster_pass"] = fill_secret(data, "cluster_pass")
+        else:
+            data["cluster_pass"] = ""
+        req = os.path.join(VAR, "bases-%s.json" % int(time.time() * 1000))
+        with open(req, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False)
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup.py")
+        try:
+            proc = subprocess.run(
+                [sys.executable, script, "--bases", req],
+                capture_output=True, text=True, timeout=70,
+                env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
+        except subprocess.TimeoutExpired:
+            self._send(200, {"ok": False, "msg": "Сервер 1С не ответил за отведённое время.", "bases": []})
+            return
+        raw = (proc.stdout or "").strip().splitlines()
+        parsed = {}
+        if raw:
+            try:
+                parsed = json.loads(raw[-1])
+            except Exception:
+                parsed = {}
+        if not parsed:
+            text = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+            self._send(200, {"ok": False, "msg": text or "Не удалось получить список баз.", "bases": []})
+            return
+        self._send(200, parsed)
+
     def _test(self, data):
         data = dict(data)
         data["pass"] = fill_secret(data, "pass")
@@ -483,7 +540,7 @@ class H(BaseHTTPRequestHandler):
             json.dump(data, handle, ensure_ascii=False)
         try:
             proc = subprocess.run(
-                [sys.executable, os.path.join(TARGET, "bin/backup.py"), "--test", req],
+                [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup.py"), "--test", req],
                 capture_output=True, text=True, timeout=200,
                 env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
         except subprocess.TimeoutExpired:
@@ -558,9 +615,9 @@ class H(BaseHTTPRequestHandler):
             except OSError:
                 pass
         if row.get("compatible"):
-            msg = "Платформа %s готова. Её можно выбирать в новых заданиях." % row.get("label")
+            msg = "Платформа %s готова. Её можно выбирать в заданиях." % row.get("label")
         else:
-            msg = "Файл принят, но эта платформа для другого процессора и на этом NAS не запустится. Загрузите сборку для вашей модели."
+            msg = "Эта сборка не подходит для этого NAS."
         self._send(200, {"ok": bool(row.get("compatible")), "msg": msg, "platforms": plats.list_public()})
 
     def _drain(self, remaining):

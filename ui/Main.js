@@ -31,12 +31,12 @@ Ext.define('SYNO.SDS.OneCBackup.Main', {
         this.callParent([config]);
         this.onClickHelp = function () {
             var win = new Ext.Window({
-                title: 'Synology 1C Enterprise Backup',
-                width: 840,
-                height: 600,
+                title: 'Synology 1C Enterprise Backup & Restore',
+                width: 920,
+                height: 640,
                 modal: true,
                 layout: 'fit',
-                html: '<iframe title="Справка" src="/webman/3rdparty/OneCBackup/help/rus/index.html" style="width:100%;height:100%;border:0;background:#fff;"></iframe>'
+                html: '<iframe title="Справка" src="/webman/3rdparty/OneCBackup/help/rus/viewer.html" style="width:100%;height:100%;border:0;background:#fff;"></iframe>'
             });
             win.show();
         };

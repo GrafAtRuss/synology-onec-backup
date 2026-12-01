@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Справка</title>
+<style>
+html,body { margin:0; height:100%; background:#fff; }
+body { display:flex; font:13px/1.45 "Segoe UI", system-ui, Arial, sans-serif; color:#1f2933; }
+nav { width:232px; flex:none; background:#f6f7f9; border-right:1px solid #e5e7eb; overflow:auto; }
+nav .cap { padding:16px 16px 8px; font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:#6b7280; }
+nav button { display:block; width:100%; text-align:left; background:none; border:0; border-left:3px solid transparent; padding:10px 16px; cursor:pointer; color:#1f2933; font:inherit; }
+nav button.on { background:#e8f3fc; color:#0576e8; border-left-color:#0576e8; font-weight:700; }
+nav button:hover { background:#eef2f6; }
+main { flex:1; min-width:0; }
+iframe { border:0; width:100%; height:100%; background:#fff; }
+</style>
+</head>
+<body>
+<nav>
+  <div class="cap">Содержание</div>
+  <div id="nav"></div>
+</nav>
+<main><iframe id="page" title="Раздел справки" src="index.html"></iframe></main>
+<script>
+var pages = [
+["index.html","Обзор"],
+["before.html","Перед началом"],
+["platforms.html","Платформа"],
+["task.html","Создание задания"],
+["restore.html","Восстановление"],
+["license.html","Лицензия"]
+];
+function showHelp(href) {
+  var name = String(href || "index.html").split("?")[0].split("/").pop();
+  var known = false;
+  for (var i = 0; i < pages.length; i++) if (pages[i][0] === name) known = true;
+  if (!known) name = "index.html";
+  document.getElementById("page").src = name;
+  var buttons = document.querySelectorAll("#nav button");
+  for (var j = 0; j < buttons.length; j++) buttons[j].className = buttons[j].getAttribute("data-href") === name ? "on" : "";
+}
+window.showHelp = showHelp;
+var nav = document.getElementById("nav");
+for (var i = 0; i < pages.length; i++) {
+  var btn = document.createElement("button");
+  btn.type = "button";
+  btn.setAttribute("data-href", pages[i][0]);
+  btn.textContent = pages[i][1];
+  btn.onclick = (function (href) { return function () { showHelp(href); }; })(pages[i][0]);
+  nav.appendChild(btn);
+}
+showHelp("index.html");
+</script>
+</body>
+</html>

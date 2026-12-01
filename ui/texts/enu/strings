@@ -1,6 +1,6 @@
 [app]
-displayname="Synology 1C Enterprise Backup"
-description="1C configuration backup"
+displayname="Synology 1C Enterprise Backup & Restore"
+description="1C infobase backup and restore"
 
 [locale]
 code="enu"

@@ -227,6 +227,16 @@ def _guess_version(binary, original_name):
     return ""
 
 
+def _find_named(dest, name):
+    hits = []
+    for root, _dirs, files in os.walk(dest):
+        if name in files:
+            path = os.path.join(root, name)
+            if os.path.isfile(path) and os.path.getsize(path) > 10000:
+                hits.append(path)
+    return hits
+
+
 def install(upload_path, original_name):
     stage = tempfile.mkdtemp(prefix="onec-plat-", dir=VAR)
     try:
@@ -235,48 +245,69 @@ def install(upload_path, original_name):
         except RuntimeError:
             raise
         except Exception:
-            raise RuntimeError("Файл не похож на дистрибутив платформы 1С. Нужен .run, .deb, .tar.gz или .zip.")
+            raise RuntimeError("Файл не похож на дистрибутив платформы 1С. Нужен полный setup-full для Linux: .run, .deb, .tar.gz или .zip.")
         binary = _find_binary(stage)
         if not binary:
             _nested_debs(stage)
             binary = _find_binary(stage)
         if not binary:
             raise RuntimeError(
-                "В файле не найден клиент 1С (программа 1cv8). "
-                "Загрузите дистрибутив клиента платформы для Linux: deb, tar.gz или setup-full.run."
+                "В файле нет конфигуратора 1cv8. Тонкий клиент не подходит. "
+                "Загрузите полный дистрибутив платформы Linux (setup-full) для этого NAS."
             )
-        arch = elf_arch(binary) or "unknown"
+        with open(binary, "rb") as handle:
+            magic = handle.read(4)
+        if magic[:4] != b"\x7fELF":
+            raise RuntimeError("Это не сборка Linux. Нужен полный дистрибутив платформы для Linux, не Windows и не macOS.")
+        arch = elf_arch(binary) or ""
+        need = nas_arch()
+        names = {"x86_64": "64-bit Intel/AMD", "aarch64": "64-bit ARM"}
+        if arch != need:
+            raise RuntimeError(
+                "Эта сборка для %s, а NAS работает на %s. Загрузите полный дистрибутив Linux именно для %s."
+                % (names.get(arch, arch or "другой архитектуры"), names.get(need, need), names.get(need, need))
+            )
+        if os.path.getsize(binary) < 200000:
+            raise RuntimeError("Файл 1cv8 слишком мал и не является рабочей платформой.")
+        rac_hits = [path for path in _find_named(stage, "rac") if elf_arch(path) == need]
+        if not rac_hits:
+            raise RuntimeError(
+                "Эта сборка не подойдёт: рядом с 1cv8 нет утилиты rac, без неё нельзя показать список баз. "
+                "Нужен полный дистрибутив Linux (setup-full), а не тонкий клиент и не отдельная серверная часть."
+            )
         version = _guess_version(binary, original_name) or "без-номера"
         ident = "%s-%s" % (version, arch)
         root = os.path.dirname(binary)
+        rac_src = rac_hits[0]
+        if os.path.dirname(rac_src) != root:
+            shutil.copy2(rac_src, os.path.join(root, "rac"))
+            os.chmod(os.path.join(root, "rac"), 0o755)
         final = os.path.join(PLATFORMS, ident)
         os.makedirs(PLATFORMS, exist_ok=True)
         if os.path.isdir(final):
             shutil.rmtree(final)
         shutil.move(root, final)
         moved = os.path.join(final, "1cv8")
-        if not os.path.isfile(moved):
+        rac_final = os.path.join(final, "rac")
+        if not os.path.isfile(moved) or not os.path.isfile(rac_final):
             raise RuntimeError("Не удалось подготовить платформу")
         for dirpath, dirnames, filenames in os.walk(final):
             os.chmod(dirpath, 0o755)
             for name in filenames:
                 full = os.path.join(dirpath, name)
-                if name in ("1cv8", "1cv8c", "1cv8s") or name.endswith(".so"):
+                if name in ("1cv8", "1cv8c", "1cv8s", "rac") or name.endswith(".so"):
                     try:
                         os.chmod(full, 0o755)
                     except OSError:
                         pass
-        compatible = arch == nas_arch()
-        arch_name = {"x86_64": "64-bit Intel", "aarch64": "64-bit ARM"}.get(arch, arch)
+        arch_name = names.get(arch, arch)
         label = "%s, %s" % (version, arch_name)
-        if not compatible:
-            label += " — не для этого NAS"
         row = {
             "id": ident,
             "version": version,
             "arch": arch,
             "label": label,
-            "compatible": compatible,
+            "compatible": True,
             "bin": moved,
             "dir": final,
         }
