@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Synology 1C Enterprise Backup</title>
+<style>
+:root { --blue:#0576e8; --blue-h:#0460c0; --bg:#f4f5f7; --line:#e5e7eb; --text:#2b2f33; --muted:#6b7280; }
+* { box-sizing:border-box; }
+html,body { margin:0; height:100%; font:13px/1.45 "Segoe UI", system-ui, Arial, sans-serif; color:var(--text); background:var(--bg); }
+.app { display:flex; height:100vh; }
+.side { width:260px; background:#fff; border-right:1px solid var(--line); display:flex; flex-direction:column; }
+.tb { display:flex; gap:6px; padding:10px; border-bottom:1px solid var(--line); }
+.tb button { width:32px; height:32px; border-radius:3px; border:1px solid #cfd4da; background:#fff; color:#333; cursor:pointer; font-size:16px; padding:0; }
+.tb button.primary { background:var(--blue); border-color:var(--blue); color:#fff; font-size:20px; font-weight:500; }
+.tasks { flex:1; overflow:auto; }
+.task { padding:10px 12px; border-bottom:1px solid #f2f3f5; cursor:pointer; display:flex; gap:10px; align-items:center; }
+.task.active, .task:hover { background:#e8f3fc; }
+.st { width:28px; height:28px; border-radius:50%; flex:none; display:flex; align-items:center; justify-content:center; font-size:14px; font-weight:700; }
+.st.never { background:#fff; border:2px solid #c5cad1; color:#9aa1a9; }
+.st.ok { background:#2eaa4b; color:#fff; }
+.st.bad { background:#e24b3b; color:#fff; }
+.st.run { background:#fff; border:3px solid #d6e8fb; border-top-color:#0576e8; color:transparent; animation:spin .8s linear infinite; }
+@keyframes spin { to { transform:rotate(360deg); } }
+.empty { color:var(--muted); text-align:center; padding:36px 16px; }
+.side-foot { border-top:1px solid var(--line); padding:8px 10px; }
+.side-foot button { width:100%; height:30px; border:1px solid #d5d8de; background:#fff; border-radius:3px; cursor:pointer; font-size:12px; }
+.main { flex:1; display:flex; flex-direction:column; min-width:0; }
+.top { background:#fff; border-bottom:1px solid var(--line); padding:12px 16px; font-size:16px; font-weight:600; }
+.body { flex:1; overflow:auto; padding:16px; }
+.banner { background:#fff; border:1px solid var(--line); border-radius:4px; padding:16px; display:flex; gap:14px; align-items:flex-start; }
+.badge { width:42px; height:42px; border-radius:50%; background:#fff4d6; display:flex; align-items:center; justify-content:center; font-size:18px; flex:none; }
+.grid { display:flex; gap:12px; margin-top:12px; }
+.card { background:#fff; border:1px solid var(--line); border-radius:4px; flex:1; min-width:0; }
+.card h3 { margin:0; padding:10px 14px; border-bottom:1px solid var(--line); font-size:13px; }
+.card .pad { padding:12px 14px; }
+.kv { display:grid; grid-template-columns:140px 1fr; gap:6px 10px; }
+.btn { height:32px; border-radius:16px; border:none; background:var(--blue); color:#fff; padding:0 16px; cursor:pointer; font-size:13px; }
+.btn.sec { background:#f3f4f6; color:#333; border:1px solid #d5d8de; }
+.foot { border-top:1px solid var(--line); background:#fff; color:#8a9099; font-size:11px; text-align:center; padding:6px 10px; }
+.foot a { color:#0576e8; }
+pre.log { background:#1e1e1e; color:#d6d6d6; padding:10px; border-radius:4px; max-height:160px; overflow:auto; font-size:12px; margin:12px 0 0; }
+.prog { margin:12px 0 0; }
+.prog-top { display:flex; justify-content:space-between; font-size:12px; margin-bottom:6px; }
+.prog-track { height:10px; background:#e4e8ee; border-radius:5px; overflow:hidden; }
+.prog-bar { height:100%; width:0; background:#0576e8; }
+.prog-bar.err { background:#d53b3b; }
+.prog-bar.ok { background:#2f9e44; }
+.mask { position:fixed; inset:0; background:rgba(0,0,0,.35); display:none; align-items:center; justify-content:center; z-index:20; }
+.mask.on { display:flex; }
+.wiz { width:760px; max-width:calc(100vw - 32px); background:#fff; border-radius:4px; box-shadow:0 12px 40px rgba(0,0,0,.28); overflow:hidden; }
+.wiz h2 { margin:0; background:var(--blue); color:#fff; font-size:15px; font-weight:600; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; }
+.wiz h2 button { background:none; border:none; color:#fff; font-size:18px; cursor:pointer; }
+.wiz .inner { padding:16px 18px 8px; max-height:62vh; overflow:auto; }
+.wiz .actions { display:flex; justify-content:flex-end; gap:8px; padding:12px 16px; background:#f7f8fa; border-top:1px solid var(--line); }
+label { display:block; margin:10px 0 4px; font-weight:600; }
+input, select, textarea { width:100%; max-width:460px; border:1px solid #cfd4da; border-radius:3px; padding:6px 8px; font-size:13px; }
+.hint { color:var(--muted); margin-top:6px; }
+.err { color:#c0392b; white-space:pre-wrap; margin-top:8px; }
+.step { display:none; }
+.step.on { display:block; }
+.tree { border:1px solid #d0d4da; background:#fff; max-width:560px; }
+.tree-head { display:flex; align-items:center; justify-content:space-between; height:36px; padding:0 10px; background:#f5f6f8; border-bottom:1px solid #e3e5e8; }
+.tree-body { max-height:220px; overflow:auto; }
+.frow { display:flex; align-items:center; gap:8px; height:32px; margin:0; padding:0 10px; border-bottom:1px solid #f3f4f6; cursor:pointer; }
+.frow.on { background:#d6ebfa; }
+.open { margin-left:auto; color:#0576e8; font-size:18px; }
+.days { display:inline-flex; border:1px solid #c5cad1; border-radius:2px; overflow:hidden; }
+.day { width:48px; height:28px; border:none; border-right:1px solid #c5cad1; background:#fff; cursor:pointer; }
+.day.on { background:#0576e8; color:#fff; }
+.hb-label { margin:16px 0 6px; font-weight:600; }
+.hb-check, .hb-radio { display:flex; align-items:center; gap:8px; margin:8px 0; font-weight:400; }
+.hb-indent { margin:0 0 8px 24px; }
+.hb-note { margin:0 0 8px 24px; background:#f7f8fa; border:1px solid #e5e7eb; padding:8px 12px; }
+.hb-num { width:72px; display:inline-block; }
+.plat { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:8px 0; border-bottom:1px solid #f0f1f3; }
+.wiz.sheet { width:880px; height:min(78vh,680px); display:flex; flex-direction:column; }
+.wiz.sheet iframe { flex:1; border:0; width:100%; background:#fff; }
+.notice-text { margin:0; white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="tb">
+      <button class="primary" title="Создать" onclick="openWiz()">+</button>
+      <button title="Справка" onclick="openHelp()">?</button>
+      <button title="Платформы 1С" onclick="openPlatforms()">&#128230;</button>
+      <button title="Лицензия" onclick="openLicense()">&#128273;</button>
+      <button title="Обновить" onclick="reloadAll()">&#8635;</button>
+    </div>
+    <div class="tasks" id="taskList"></div>
+    <div class="side-foot">
+      <button type="button" onclick="document.getElementById('impFile').click()">Импортировать задание</button>
+      <input id="impFile" type="file" accept="application/json,.json" hidden onchange="importTaskFile(this)">
+    </div>
+  </aside>
+  <section class="main">
+    <div class="top">Резервное копирование конфигураций 1С:Предприятие</div>
+    <div class="body" id="main"></div>
+    <div class="foot">Автор: Ермаков Алексей Сергеевич · ИП Ермаков А.С. · <a href="https://ип-ермаков.рф" target="_blank">ип-ермаков.рф</a> · info@ip-ermakov.ru · +7-991-866-1848 · <a href="#" onclick="openLicense(); return false;" id="licFoot">Лицензия</a></div>
+  </section>
+</div>
+
+<div class="mask" id="mask">
+  <div class="wiz">
+    <h2><span id="wizTitle">Новое задание</span><button type="button" onclick="closeWiz()">×</button></h2>
+    <div class="inner">
+      <div class="step on" id="s1">
+        <label>Имя задания</label><input id="w_name" placeholder="Бухгалтерия">
+        <label>Платформа 1С</label><select id="w_plat"></select>
+        <div class="hint">Список берётся из загруженных дистрибутивов. Если нужной версии нет, закройте мастер и нажмите кнопку платформ.</div>
+        <label class="hb-radio"><input type="radio" name="kind" value="server" checked onchange="toggleKind()"> Серверная база</label>
+        <label class="hb-radio"><input type="radio" name="kind" value="file" onchange="toggleKind()"> Файловая база на этом NAS</label>
+        <div id="kindServer">
+          <label>Сервер и база</label><input id="w_server" placeholder="srv-1c\accounting">
+        </div>
+        <div id="kindFile" style="display:none">
+          <label>Каталог базы</label>
+          <div class="tree">
+            <div class="tree-head"><span id="filePath">Общие папки</span></div>
+            <div class="tree-body" id="fileList"></div>
+          </div>
+          <div class="hint">Выбрано: <b id="fileChosen">не выбрано</b></div>
+          <input type="hidden" id="w_file" value="">
+        </div>
+        <label>Пользователь</label><input id="w_user">
+        <label>Пароль</label><input id="w_pass" type="password">
+        <div style="margin-top:12px"><button class="btn sec" type="button" onclick="testConn()">Проверить подключение</button></div>
+        <div id="connMsg" class="hint"></div>
+      </div>
+      <div class="step" id="s2">
+        <label>Папка на NAS для файлов конфигурации</label>
+        <div class="tree">
+          <div class="tree-head">
+            <span id="nasPath">Общие папки</span>
+            <button class="btn sec" type="button" onclick="pickNas()">Выбрать</button>
+          </div>
+          <div class="tree-body" id="nasList"></div>
+        </div>
+        <div class="hint">Выбрано: <b id="nasChosen">не выбрано</b></div>
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <input id="newFolder" placeholder="Имя новой папки">
+          <button class="btn sec" type="button" onclick="createFolder()">Создать папку</button>
+        </div>
+        <input type="hidden" id="w_nas">
+        <div class="hint">Сюда сохраняется файл конфигурации .cf. Данные информационной базы в эту копию не входят.</div>
+      </div>
+      <div class="step" id="s3">
+        <label class="hb-check"><input type="checkbox" id="schedOn" checked onchange="toggleBlock('schedBox', this.checked)"> Включить расписание</label>
+        <div id="schedBox">
+          <div class="hb-label">Дни</div>
+          <div class="days" id="days">
+            <button type="button" class="day on" data-d="0">Вс</button>
+            <button type="button" class="day on" data-d="1">Пн</button>
+            <button type="button" class="day on" data-d="2">Вт</button>
+            <button type="button" class="day on" data-d="3">Ср</button>
+            <button type="button" class="day on" data-d="4">Чт</button>
+            <button type="button" class="day on" data-d="5">Пт</button>
+            <button type="button" class="day on" data-d="6">Сб</button>
+          </div>
+          <div class="hb-label">Время</div>
+          <div style="display:flex;gap:6px;align-items:center"><select id="w_hour" style="width:72px"></select><span>:</span><select id="w_min" style="width:72px"></select></div>
+          <label class="hb-radio"><input type="radio" name="rep" value="0" checked onchange="toggleRepeat()"> Один раз в выбранные дни</label>
+          <label class="hb-radio"><input type="radio" name="rep" value="n" onchange="toggleRepeat()"> Повторять каждые <select id="w_repeat" style="width:72px"></select> ч.</label>
+          <div id="repRange">
+            <div class="hb-label">Последний запуск</div>
+            <div style="display:flex;gap:6px;align-items:center"><select id="w_until_h" style="width:72px"></select><span>:</span><select id="w_until_m" style="width:72px"></select></div>
+          </div>
+        </div>
+      </div>
+      <div class="step" id="s4">
+        <label class="hb-check"><input type="checkbox" id="rotOn" checked> Удалять старые копии</label>
+        <label class="hb-radio"><input type="radio" name="rot" value="count" checked> Хранить последние <input class="hb-num" id="w_keep" value="30"> копий</label>
+        <label class="hb-radio"><input type="radio" name="rot" value="smart"> Smart Recycle, не больше <input class="hb-num" id="w_keep_smart" value="256"> копий</label>
+        <div class="hb-note">Smart Recycle оставляет почасовые копии за сутки, ежедневные за месяц и еженедельные старше месяца.</div>
+        <label class="hb-check"><input type="checkbox" id="runNowOn" checked> Сохранить конфигурацию сразу после создания</label>
+        <div id="saveMsg" class="hint"></div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn sec" type="button" onclick="wizPrev()">Назад</button>
+      <button class="btn" type="button" id="wizNext" onclick="wizNext()">Далее</button>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="pmask">
+  <div class="wiz" style="width:560px">
+    <h2>Платформы 1С<button type="button" onclick="closePlatforms()">×</button></h2>
+    <div class="inner">
+      <p class="hint" style="margin-top:0">Загрузите дистрибутив клиента платформы для Linux: файл .run, .deb, .tar.gz или .zip. Можно хранить несколько версий сразу. В задании выбирается одна из них.</p>
+      <div id="platList"></div>
+      <div id="platMsg" class="hint"></div>
+    </div>
+    <div class="actions">
+      <button class="btn sec" type="button" onclick="closePlatforms()">Закрыть</button>
+      <button class="btn" type="button" onclick="document.getElementById('platFile').click()">Загрузить платформу</button>
+      <input id="platFile" type="file" hidden onchange="uploadPlatform(this)">
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="rmask">
+  <div class="wiz" style="width:560px">
+    <h2>Загрузка конфигурации<button type="button" onclick="closeRestore()">×</button></h2>
+    <div class="inner">
+      <div class="hint">Будет загружена конфигурация в ту же базу. Данные информационной базы не откатываются. Перед загрузкой убедитесь, что в базе нет пользователей.</div>
+      <div class="tree" style="margin-top:10px"><div class="tree-body" id="rVerList"></div></div>
+      <div id="rMsg" class="hint"></div>
+    </div>
+    <div class="actions">
+      <button class="btn sec" type="button" onclick="closeRestore()">Закрыть</button>
+      <button class="btn" type="button" onclick="doRestore()">Загрузить</button>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="imask">
+  <div class="wiz" style="width:520px">
+    <h2>Лицензия<button type="button" onclick="closeInfo()">×</button></h2>
+    <div class="inner"><div class="kv" id="licInfo"></div><div id="infoMsg" class="hint"></div></div>
+    <div class="actions">
+      <button class="btn sec" type="button" onclick="closeInfo()">Закрыть</button>
+      <button class="btn sec" type="button" onclick="showOnline()">Изменить</button>
+    </div>
+  </div>
+</div>
+<div class="mask" id="lmask">
+  <div class="wiz" style="width:520px">
+    <h2>Активация<button type="button" onclick="closeLicense()">×</button></h2>
+    <div class="inner">
+      <label>Лицензионный ключ</label><input id="lic_key" placeholder="APPL-...." autocomplete="off">
+      <div id="licMsg" class="hint"></div>
+      <div class="hint">Введите ключ, полученный при покупке, и нажмите «Активировать». Номер устройства подставится сам. Если связи с сайтом нет, уже активированная лицензия продолжит работать.</div>
+    </div>
+    <div class="actions">
+      <button class="btn sec" type="button" onclick="closeLicense()">Закрыть</button>
+      <button class="btn sec" type="button" onclick="openOffline()">Нет интернета</button>
+      <button class="btn" type="button" onclick="activateLicense()">Активировать</button>
+    </div>
+  </div>
+</div>
+<div class="mask" id="omask">
+  <div class="wiz" style="width:520px">
+    <h2>Активация без интернета<button type="button" onclick="closeOffline()">×</button></h2>
+    <div class="inner">
+      <label>Серийный номер</label><input id="off_serial" readonly>
+      <label>Лицензионный ключ</label><input id="off_key" autocomplete="off">
+      <div class="hint">Если NAS не подключён к интернету, откройте на любом компьютере страницу «Офлайн-активация» на сайте ип-ермаков.рф. Укажите ключ и серийный номер с этого экрана, выберите это приложение в списке и вставьте сюда полученный код.</div>
+      <label>Код активации</label><textarea id="lic_secret" rows="3"></textarea>
+      <div id="offMsg" class="hint"></div>
+    </div>
+    <div class="actions">
+      <button class="btn sec" type="button" onclick="backToOnline()">Назад</button>
+      <button class="btn" type="button" onclick="activateOffline()">Активировать</button>
+    </div>
+  </div>
+</div>
+<div class="mask" id="nmask">
+  <div class="wiz" style="width:480px">
+    <h2>Сообщение<button type="button" onclick="closeNotice()">×</button></h2>
+    <div class="inner"><p class="notice-text" id="noticeText"></p></div>
+    <div class="actions"><button class="btn" type="button" onclick="closeNotice()">Закрыть</button></div>
+  </div>
+</div>
+<div class="mask" id="hmask">
+  <div class="wiz sheet">
+    <h2>Справка<button type="button" onclick="closeHelp()">×</button></h2>
+    <iframe id="helpFrame" title="Справка" src="about:blank"></iframe>
+  </div>
+</div>
+
+<script>
+const API = "/webman/3rdparty/OneCBackup/api";
+let tasks = [];
+let platforms = [];
+let selected = null;
+let step = 1;
+let editing = null;
+let lic = { activated: false, limited: true, serial: "", message: "" };
+let sawRun = false;
+let live = { running: false };
+
+function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, c => "&#"+c.charCodeAt(0)+";"); }
+function notice(text){ document.getElementById("noticeText").textContent = text || ""; document.getElementById("nmask").classList.add("on"); }
+function closeNotice(){ document.getElementById("nmask").classList.remove("on"); }
+function openHelp(){ document.getElementById("helpFrame").src = "help/rus/index.html?_ts="+Date.now(); document.getElementById("hmask").classList.add("on"); }
+function closeHelp(){ document.getElementById("hmask").classList.remove("on"); }
+
+async function api(path, opts){
+  const res = await fetch(API + path, Object.assign({ credentials: "same-origin" }, opts||{}));
+  const text = await res.text();
+  let data = {};
+  try { data = JSON.parse(text); } catch(e) { throw new Error("Служба пакета не отвечает"); }
+  if (!res.ok && data.error) throw new Error(data.error);
+  return data;
+}
+
+function taskState(t){
+  if (live.running && String(live.task_id)===String(t.id)) return "run";
+  if (t.last_status==="ok") return "ok";
+  if (t.last_status==="error") return "bad";
+  return "never";
+}
+function stateTitle(t){
+  const s = taskState(t);
+  if (s==="run") return "Выполняется";
+  if (s==="ok") return "Готово без ошибок" + (t.last_run ? ", "+t.last_run : "");
+  if (s==="bad") return "Готово с ошибками" + (t.last_run ? ", "+t.last_run : "");
+  return "Не выполнялось";
+}
+function renderList(){
+  const el = document.getElementById("taskList");
+  if (!tasks.length){ el.innerHTML = '<div class="empty">Нет заданий.<br>Нажмите + чтобы создать.</div>'; return; }
+  el.innerHTML = tasks.map(t => {
+    const s = taskState(t);
+    const mark = s==="ok" ? "✓" : (s==="bad" ? "!" : "");
+    return '<div class="task'+(t.id===selected?' active':'')+'" onclick="showTask(\''+esc(t.id)+'\')"><span class="st '+s+'">'+mark+'</span><div><b>'+esc(t.name)+'</b><div class="hint">'+esc(stateTitle(t))+'</div></div></div>';
+  }).join("");
+}
+function platLabel(id){
+  const p = platforms.find(x => x.id===id);
+  return p ? p.label : "не выбрана";
+}
+function showTask(id){
+  selected = id;
+  renderList();
+  const t = tasks.find(x => x.id===id);
+  if (!t) return;
+  const where = t.ib_kind==="file" ? (t.file_path||"—") : (t.server||"—");
+  document.getElementById("main").innerHTML =
+    '<div class="banner"><div class="badge">1C</div><div style="flex:1"><b>'+esc(t.name)+'</b>'+
+    '<div class="hint">Сохраняется конфигурация информационной базы, без данных.</div>'+
+    '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">'+
+    '<button class="btn" onclick="runNow(\''+esc(t.id)+'\')">Сохранить сейчас</button>'+
+    '<button class="btn sec" onclick="editTask()">Изменить</button>'+
+    '<button class="btn sec" onclick="openRestore()">Загрузить</button>'+
+    '<button class="btn sec" onclick="deleteTask()">Удалить</button>'+
+    '<button class="btn sec" onclick="exportTask()">Экспортировать</button></div>'+
+    '<div class="prog" id="prog" style="display:none"><div class="prog-top"><span id="progMsg">Ожидание</span><b id="progPct">0%</b></div><div class="prog-track"><div class="prog-bar" id="progBar"></div></div></div></div></div>'+
+    '<div class="grid"><div class="card"><h3>База</h3><div class="pad kv"><div>Платформа</div><div>'+esc(platLabel(t.platform_id))+'</div><div>База</div><div>'+esc(where)+'</div><div>Пользователь</div><div>'+esc(t.user||"—")+'</div></div></div>'+
+    '<div class="card"><h3>Куда</h3><div class="pad kv"><div>Папка</div><div>'+esc(t.nas_dir||"—")+'</div><div>Расписание</div><div>'+esc(schedText(t))+'</div><div>Ротация</div><div>'+esc(rotText(t))+'</div></div></div></div>'+
+    '<pre class="log" id="log">Загрузка журнала…</pre>';
+  api("/api/logs?id="+encodeURIComponent(id)).then(d => { const n=document.getElementById("log"); if(n) n.textContent = d.logs || "Журнал этого задания пуст."; }).catch(()=>{});
+  refreshProgress();
+}
+function schedText(t){
+  if (t.sched_on===false) return "Выключено";
+  const names=["Вс","Пн","Вт","Ср","Чт","Пт","Сб"];
+  const days=(t.days||[]).map(d=>names[d]).join(" ");
+  const hh=String(t.hour??2).padStart(2,"0"), mm=String(t.min??0).padStart(2,"0");
+  return (days||"каждый день")+", "+hh+":"+mm+(Number(t.repeat) ? ", каждые "+t.repeat+" ч." : "");
+}
+function rotText(t){
+  if (t.rot_on===false) return "Выключена";
+  if (t.rot_mode==="smart") return "Smart Recycle, до "+(t.keep||256);
+  return "последние "+(t.keep||30);
+}
+function emptyMain(){
+  document.getElementById("main").innerHTML = '<div class="banner"><div class="badge">1C</div><div><b>Заданий ещё нет</b><div class="hint">Сначала загрузите платформу 1С, затем создайте задание: база, папка на NAS, расписание.</div></div></div>';
+}
+async function reloadAll(){
+  const d = await api("/api/tasks");
+  tasks = d.tasks || [];
+  platforms = d.platforms || [];
+  try {
+    lic = await api("/api/license");
+  } catch(e) {}
+  paintLicense();
+  renderList();
+  if (selected && tasks.some(t => t.id===selected)) showTask(selected);
+  else { selected = null; emptyMain(); }
+}
+function paintLicense(){
+  const foot = document.getElementById("licFoot");
+  if (foot) foot.textContent = lic.activated ? "Лицензия активна" : "Лицензия не активирована";
+}
+function fillSelect(el, from, to){
+  if (!el || el.options.length) return;
+  for (let i=from;i<=to;i++) el.add(new Option(String(i).padStart(2,"0"), String(i)));
+}
+function fillTime(){
+  fillSelect(document.getElementById("w_hour"), 0, 23);
+  fillSelect(document.getElementById("w_min"), 0, 59);
+  fillSelect(document.getElementById("w_until_h"), 0, 23);
+  fillSelect(document.getElementById("w_until_m"), 0, 59);
+  const rep = document.getElementById("w_repeat");
+  if (rep && !rep.options.length) for (let i=1;i<=12;i++) rep.add(new Option(String(i), String(i)));
+}
+function fillPlats(selectedId){
+  const sel = document.getElementById("w_plat");
+  const rows = platforms.filter(p => p.compatible);
+  sel.innerHTML = rows.map(p => '<option value="'+esc(p.id)+'">'+esc(p.label)+'</option>').join("") || '<option value="">Нет подходящей платформы</option>';
+  if (selectedId) sel.value = selectedId;
+}
+function toggleKind(){
+  const file = document.querySelector('input[name=kind]:checked').value === "file";
+  document.getElementById("kindServer").style.display = file ? "none" : "block";
+  document.getElementById("kindFile").style.display = file ? "block" : "none";
+}
+function toggleRepeat(){
+  document.getElementById("repRange").style.display = document.querySelector('input[name=rep]:checked').value==="n" ? "block" : "none";
+}
+function toggleBlock(id, on){
+  const el = document.getElementById(id);
+  el.style.opacity = on ? "1" : ".45";
+  el.style.pointerEvents = on ? "auto" : "none";
+}
+document.getElementById("days").addEventListener("click", function(e){
+  if (e.target.classList.contains("day")) e.target.classList.toggle("on");
+});
+function openWiz(src){
+  editing = src ? src.id : null;
+  step = 1;
+  fillTime();
+  fillPlats(src && src.platform_id);
+  document.getElementById("w_name").value = src ? (src.name||"") : "";
+  document.getElementById("w_server").value = src ? (src.server||"") : "";
+  document.getElementById("w_user").value = src ? (src.user||"") : "";
+  document.getElementById("w_pass").value = "";
+  document.getElementById("w_file").value = src ? (src.file_path||"") : "";
+  document.getElementById("fileChosen").textContent = src && src.file_path ? src.file_path : "не выбрано";
+  document.getElementById("w_nas").value = src ? (src.nas_dir||"") : "";
+  document.getElementById("nasChosen").textContent = src && src.nas_dir ? src.nas_dir : "не выбрано";
+  document.querySelector('input[name=kind][value="'+(src && src.ib_kind==="file" ? "file" : "server")+'"]').checked = true;
+  toggleKind();
+  document.getElementById("schedOn").checked = !src || src.sched_on!==false;
+  document.getElementById("w_hour").value = String(src ? (src.hour??2) : 2);
+  document.getElementById("w_min").value = String(src ? (src.min??0) : 0);
+  document.getElementById("w_until_h").value = String(src ? (src.until_hour??23) : 23);
+  document.getElementById("w_until_m").value = String(src ? (src.until_min??0) : 0);
+  document.querySelector('input[name=rep][value="'+(src && src.repeat ? "n" : "0")+'"]').checked = true;
+  if (src && src.repeat) document.getElementById("w_repeat").value = String(src.repeat);
+  document.querySelectorAll(".day").forEach(b => b.classList.toggle("on", !src || (src.days||[0,1,2,3,4,5,6]).indexOf(Number(b.dataset.d))>=0));
+  document.getElementById("rotOn").checked = !src || src.rot_on!==false;
+  document.querySelector('input[name=rot][value="'+(src && src.rot_mode==="smart" ? "smart" : "count")+'"]').checked = true;
+  document.getElementById("w_keep").value = src && src.rot_mode!=="smart" ? (src.keep||30) : 30;
+  document.getElementById("w_keep_smart").value = src && src.rot_mode==="smart" ? (src.keep||256) : 256;
+  document.getElementById("runNowOn").checked = !src;
+  document.getElementById("connMsg").textContent = "";
+  document.getElementById("saveMsg").textContent = "";
+  document.getElementById("wizTitle").textContent = src ? "Изменение задания" : "Новое задание";
+  toggleRepeat();
+  showStep();
+  loadTree("fileList", "filePath", src && src.file_path ? src.file_path : "/", "file");
+  loadTree("nasList", "nasPath", src && src.nas_dir ? src.nas_dir : "/", "nas");
+  document.getElementById("mask").classList.add("on");
+}
+function closeWiz(){ document.getElementById("mask").classList.remove("on"); }
+function showStep(){
+  for (let i=1;i<=4;i++) document.getElementById("s"+i).classList.toggle("on", i===step);
+  document.getElementById("wizNext").textContent = step===4 ? "Готово" : "Далее";
+}
+function wizPrev(){ if (step>1){ step--; showStep(); } else closeWiz(); }
+function wizNext(){ if (step<4){ step++; showStep(); } else saveTask(); }
+function editTask(){
+  const t = tasks.find(x => x.id===selected);
+  if (!t) { notice("Сначала выберите задание."); return; }
+  openWiz(t);
+}
+async function loadTree(listId, pathId, path, mode){
+  const box = document.getElementById(listId);
+  box.innerHTML = '<div class="hint" style="padding:10px">Загрузка…</div>';
+  try {
+    const d = await api("/api/browse?path="+encodeURIComponent(path||"/"));
+    document.getElementById(pathId).textContent = (!d.path || d.path==="/") ? "Общие папки" : d.path;
+    window["_tree_"+mode] = d.path || "/";
+    let html = "";
+    if (d.path && d.path!=="/") html += '<div class="frow" onclick="loadTree(\''+listId+'\',\''+pathId+'\','+JSON.stringify(d.parent||"/")+',\''+mode+'\')"><span>←</span><span>Назад</span></div>';
+    (d.items||[]).forEach(it => {
+      html += '<div class="frow" onclick="chooseTree(\''+mode+'\','+JSON.stringify(it.path)+')"><span>'+esc(it.name)+'</span><span class="open" onclick="event.stopPropagation();loadTree(\''+listId+'\',\''+pathId+'\','+JSON.stringify(it.path)+',\''+mode+'\')">›</span></div>';
+    });
+    if (d.error) html += '<div class="err" style="padding:8px">'+esc(d.error)+'</div><div style="padding:0 8px 8px"><button class="btn" type="button" onclick="grantShare(\''+mode+'\')">Выдать доступ</button></div>';
+    box.innerHTML = html || '<div class="hint" style="padding:10px">Папок нет.</div>';
+  } catch(e) {
+    box.innerHTML = '<div class="err" style="padding:8px">'+esc(e.message)+'</div>';
+  }
+}
+function chooseTree(mode, path){
+  if (mode==="file") {
+    document.getElementById("w_file").value = path;
+    document.getElementById("fileChosen").textContent = path;
+  } else {
+    document.getElementById("w_nas").value = path;
+    document.getElementById("nasChosen").textContent = path;
+  }
+}
+function pickNas(){
+  const path = window._tree_nas || "";
+  if (path.indexOf("/volume")===0) chooseTree("nas", path);
+}
+async function createFolder(){
+  const name = document.getElementById("newFolder").value.trim();
+  const parent = window._tree_nas || "";
+  if (!name) { notice("Введите имя папки."); return; }
+  if (parent.indexOf("/volume")!==0) { notice("Сначала откройте общую папку."); return; }
+  try {
+    const d = await api("/api/mkdir", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({path: parent, name: name})});
+    if (!d.ok) { notice(d.msg || "Папка не создана."); return; }
+    document.getElementById("newFolder").value = "";
+    chooseTree("nas", d.path);
+    loadTree("nasList", "nasPath", parent, "nas");
+  } catch(e) { notice(e.message); }
+}
+async function grantShare(mode){
+  const path = (mode==="file" ? document.getElementById("w_file").value : document.getElementById("w_nas").value) || window["_tree_"+mode] || "";
+  const m = String(path).match(/^\/volume\d+\/([^/]+)/);
+  if (!m) { notice("Сначала откройте общую папку."); return; }
+  const share = m[1];
+  const user = "OneCBackup";
+  try {
+    const SYNO = window.parent && window.parent.SYNO;
+    if (!SYNO || !SYNO.API) throw new Error("окно вне DSM");
+    const listed = await new Promise((resolve, reject) => SYNO.API.Request({
+      api:"SYNO.Core.Share.Permission", method:"list", version:1, params:{name:share, user_group_type:"system"},
+      callback:(ok, data) => ok ? resolve(data||{}) : reject(new Error("DSM не выдал права"))
+    }));
+    let items = listed.items || listed.permissions || [];
+    let found = false;
+    items = items.map(p => { if (p.name===user){ found=true; return Object.assign({}, p, {is_writable:true, is_readonly:false, is_deny:false}); } return p; });
+    if (!found) items.push({name:user, is_writable:true, is_readonly:false, is_deny:false, is_custom:false});
+    await new Promise((resolve, reject) => SYNO.API.Request({
+      api:"SYNO.Core.Share.Permission", method:"set", version:1,
+      params:{name:share, user_group_type:"system", permissions: items},
+      callback:(ok) => ok ? resolve() : reject(new Error("DSM не записал права"))
+    }));
+    notice("Пользователю пакета выданы права на «"+share+"». Откройте папку ещё раз.");
+  } catch(e) {
+    notice("Не удалось выдать права автоматически.\n\nПанель управления → Общая папка → "+share+" → Разрешения → Системные внутренние пользователи → OneCBackup → Чтение и запись.");
+  }
+}
+async function testConn(){
+  const msg = document.getElementById("connMsg");
+  msg.className = "hint"; msg.textContent = "Проверка…";
+  const kind = document.querySelector('input[name=kind]:checked').value;
+  try {
+    const d = await api("/api/test", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
+      task_id: editing || "",
+      platform_id: document.getElementById("w_plat").value,
+      ib_kind: kind,
+      server: document.getElementById("w_server").value.trim(),
+      file_path: document.getElementById("w_file").value,
+      user: document.getElementById("w_user").value,
+      pass: document.getElementById("w_pass").value
+    })});
+    msg.className = d.ok ? "hint" : "err";
+    msg.textContent = d.msg || (d.ok ? "Подключение есть." : "Нет подключения.");
+  } catch(e) { msg.className="err"; msg.textContent = e.message; }
+}
+async function saveTask(){
+  const msg = document.getElementById("saveMsg");
+  const kind = document.querySelector('input[name=kind]:checked').value;
+  const plat = document.getElementById("w_plat").value;
+  const nas = document.getElementById("w_nas").value;
+  if (!plat) { msg.className="err"; msg.textContent = "Сначала загрузите платформу 1С."; return; }
+  if (kind==="server" && !document.getElementById("w_server").value.trim()) { msg.className="err"; msg.textContent = "Укажите сервер и имя базы."; step=1; showStep(); return; }
+  if (kind==="file" && !document.getElementById("w_file").value.startsWith("/volume")) { msg.className="err"; msg.textContent = "Выберите каталог файловой базы."; step=1; showStep(); return; }
+  if (!nas.startsWith("/volume")) { msg.className="err"; msg.textContent = "Выберите папку для копий."; step=2; showStep(); return; }
+  if (!lic.activated && !editing && tasks.length>=1) { notice("Без активации можно создать только одно задание."); openLicense(); return; }
+  const smart = document.querySelector('input[name=rot]:checked').value==="smart";
+  const prev = editing ? tasks.find(t => t.id===editing) : null;
+  const task = {
+    id: editing || String(Date.now()),
+    name: document.getElementById("w_name").value.trim() || "Конфигурация",
+    platform_id: plat,
+    ib_kind: kind,
+    server: document.getElementById("w_server").value.trim(),
+    file_path: document.getElementById("w_file").value,
+    user: document.getElementById("w_user").value,
+    pass: document.getElementById("w_pass").value || (editing ? "********" : ""),
+    nas_dir: nas,
+    file_prefix: prev && prev.file_prefix || "",
+    sched_on: document.getElementById("schedOn").checked,
+    days: Array.from(document.querySelectorAll(".day.on")).map(b => Number(b.dataset.d)),
+    hour: Number(document.getElementById("w_hour").value),
+    min: Number(document.getElementById("w_min").value),
+    repeat: document.querySelector('input[name=rep]:checked').value==="0" ? 0 : Number(document.getElementById("w_repeat").value),
+    until_hour: Number(document.getElementById("w_until_h").value),
+    until_min: Number(document.getElementById("w_until_m").value),
+    rot_on: document.getElementById("rotOn").checked,
+    rot_mode: smart ? "smart" : "count",
+    keep: Number((smart ? document.getElementById("w_keep_smart").value : document.getElementById("w_keep").value) || 30)
+  };
+  const startNow = document.getElementById("runNowOn").checked && !editing;
+  msg.className = "hint"; msg.textContent = "Сохранение…";
+  try {
+    const all = editing ? tasks.map(t => t.id===editing ? task : t) : tasks.concat([task]);
+    const d = await api("/api/tasks", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({tasks: all})});
+    if (d.ok===false) { msg.className="err"; msg.textContent = d.msg || "Лицензия не позволяет добавить задание."; openLicense(); return; }
+    closeWiz();
+    await reloadAll();
+    showTask(task.id);
+    if (startNow) runNow(task.id, true);
+  } catch(e) { msg.className="err"; msg.textContent = e.message; }
+}
+async function deleteTask(){
+  const t = tasks.find(x => x.id===selected);
+  if (!t) { notice("Сначала выберите задание."); return; }
+  if (!confirm("Удалить задание «"+t.name+"»? Файлы конфигурации на NAS останутся.")) return;
+  const all = tasks.filter(x => x.id!==selected);
+  await api("/api/tasks", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({tasks: all})});
+  selected = null;
+  await reloadAll();
+}
+async function runNow(id, silent){
+  try {
+    const d = await api("/api/backup", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id:id})});
+    if (!silent) notice(d.msg || "Сохранение запущено.");
+    setTimeout(refreshProgress, 400);
+  } catch(e) { notice(e.message); }
+}
+function exportTask(){
+  const t = tasks.find(x => x.id===selected);
+  if (!t) { notice("Сначала выберите задание."); return; }
+  const a = document.createElement("a");
+  a.href = API + "/api/export?id=" + encodeURIComponent(t.id);
+  document.body.appendChild(a); a.click(); a.remove();
+  notice("Файл задания сохранён. Перенесите его на другой NAS и нажмите «Импортировать задание». Папку с файлами .cf скопируйте отдельно. На том NAS должна быть загружена та же платформа 1С. В файле есть пароль базы.");
+}
+async function importTaskFile(input){
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (!file) return;
+  let data;
+  try { data = JSON.parse(await file.text()); }
+  catch(e) { notice("Это не файл задания."); return; }
+  try {
+    const d = await api("/api/import", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(data)});
+    if (!d.ok) { notice(d.msg || "Задание не добавлено."); if ((d.msg||"").indexOf("активац")>=0 || (d.msg||"").indexOf("одно задание")>=0) openLicense(); return; }
+    await reloadAll();
+    if (d.id) showTask(d.id);
+    notice(d.msg || "Задание добавлено.");
+  } catch(e) { notice(e.message); }
+}
+function openPlatforms(){
+  document.getElementById("platMsg").textContent = "";
+  renderPlats();
+  document.getElementById("pmask").classList.add("on");
+}
+function closePlatforms(){ document.getElementById("pmask").classList.remove("on"); }
+function renderPlats(){
+  const box = document.getElementById("platList");
+  if (!platforms.length) { box.innerHTML = '<div class="hint">Платформы ещё не загружены.</div>'; return; }
+  box.innerHTML = platforms.map(p => '<div class="plat"><div><b>'+esc(p.label)+'</b><div class="hint">'+(p.compatible ? "Можно использовать в заданиях" : "Не запустится на этом NAS")+'</div></div><button class="btn sec" type="button" onclick="deletePlat(\''+esc(p.id)+'\')">Удалить</button></div>').join("");
+}
+async function uploadPlatform(input){
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (!file) return;
+  const msg = document.getElementById("platMsg");
+  msg.className = "hint";
+  msg.textContent = "Загрузка и подготовка платформы. Для большого дистрибутива это занимает несколько минут.";
+  try {
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    const res = await fetch(API + "/api/platform", {method:"POST", body: fd, credentials:"same-origin"});
+    const d = await res.json();
+    if (d.platforms) { platforms = d.platforms; renderPlats(); }
+    msg.className = d.ok ? "hint" : "err";
+    msg.textContent = d.msg || (d.ok ? "Платформа готова." : "Платформа не подготовлена.");
+  } catch(e) {
+    msg.className = "err";
+    msg.textContent = "Не удалось загрузить файл. Если он очень большой, проверьте свободное место на томе, куда установлен пакет.";
+  }
+}
+async function deletePlat(id){
+  if (!confirm("Удалить эту платформу с NAS?")) return;
+  const d = await api("/api/platform/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id:id})});
+  if (d.platforms) platforms = d.platforms;
+  renderPlats();
+  document.getElementById("platMsg").textContent = d.msg || "";
+}
+let restoreCf = "";
+async function openRestore(){
+  const t = tasks.find(x => x.id===selected);
+  if (!t) { notice("Сначала выберите задание."); return; }
+  restoreCf = "";
+  document.getElementById("rMsg").textContent = "";
+  const box = document.getElementById("rVerList");
+  box.innerHTML = "Загрузка…";
+  document.getElementById("rmask").classList.add("on");
+  try {
+    const d = await api("/api/versions?dir="+encodeURIComponent(t.nas_dir||"")+"&prefix="+encodeURIComponent(t.file_prefix||""));
+    const rows = d.versions || [];
+    if (!rows.length) { box.innerHTML = '<div class="hint" style="padding:10px">Копий конфигурации ещё нет.</div>'; return; }
+    box.innerHTML = rows.map(v => '<label class="frow"><input type="radio" name="rver" value="'+esc(v.path)+'" onchange="restoreCf=this.value"> '+esc(v.label)+'</label>').join("");
+  } catch(e) { box.innerHTML = '<div class="err" style="padding:10px">'+esc(e.message)+'</div>'; }
+}
+function closeRestore(){ document.getElementById("rmask").classList.remove("on"); }
+async function doRestore(){
+  const t = tasks.find(x => x.id===selected);
+  const picked = restoreCf || (document.querySelector('input[name=rver]:checked')||{}).value;
+  if (!picked) { document.getElementById("rMsg").textContent = "Выберите дату копии."; return; }
+  if (!confirm("Загрузить эту конфигурацию в базу? Текущая конфигурация базы будет заменена.")) return;
+  try {
+    const d = await api("/api/restore", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
+      task_id: t.id, name: t.name, platform_id: t.platform_id, ib_kind: t.ib_kind,
+      server: t.server, file_path: t.file_path, user: t.user, pass: "********", cf: picked
+    })});
+    if (!d.ok) { document.getElementById("rMsg").className="err"; document.getElementById("rMsg").textContent = d.msg || "Не запущено."; return; }
+    closeRestore();
+    notice(d.msg || "Загрузка запущена.");
+    refreshProgress();
+  } catch(e) { document.getElementById("rMsg").textContent = e.message; }
+}
+async function refreshProgress(){
+  try {
+    const d = await api("/api/status");
+    const stopped = sawRun && d && !d.running;
+    live = d || live;
+    sawRun = !!(d && d.running);
+    if (stopped) {
+      const all = await api("/api/tasks");
+      tasks = all.tasks || tasks;
+      platforms = all.platforms || platforms;
+    }
+    renderList();
+    if (!selected) return;
+    const box = document.getElementById("prog");
+    if (!box) return;
+    const mine = !d.task_id || String(d.task_id)===String(selected);
+    if (d.running || stopped) {
+      const logs = await api("/api/logs?id="+encodeURIComponent(selected));
+      const n = document.getElementById("log");
+      if (n && logs.logs) { n.textContent = logs.logs; n.scrollTop = n.scrollHeight; }
+    }
+    if (!mine || (!d.running && !stopped)) { box.style.display = "none"; return; }
+    box.style.display = "block";
+    const pct = Math.max(0, Math.min(100, Number(d.percent)||0));
+    const bar = document.getElementById("progBar");
+    bar.style.width = pct+"%";
+    bar.className = "prog-bar" + (d.phase==="error" ? " err" : (!d.running ? " ok" : ""));
+    document.getElementById("progPct").textContent = pct+"%";
+    document.getElementById("progMsg").textContent = d.message || (d.running ? "Выполняется" : "Готово");
+  } catch(e) {}
+}
+function openLicense(){
+  if (lic.activated && lic.key_set !== false && lic.message) { showInfo(); return; }
+  showOnline();
+}
+function showInfo(){
+  closeLicense(); closeOffline();
+  const rows = [["Состояние", lic.activated ? "Активирована" : "Не активирована"], ["Кому выдана", lic.issued_to || "—"], ["Срок", lic.expires_at || "бессрочно"]];
+  document.getElementById("licInfo").innerHTML = rows.map(r => '<div>'+esc(r[0])+'</div><div>'+esc(r[1])+'</div>').join("");
+  const msg = document.getElementById("infoMsg");
+  msg.className = lic.activated ? "hint" : "err";
+  msg.textContent = lic.message || "";
+  document.getElementById("imask").classList.add("on");
+}
+function closeInfo(){ document.getElementById("imask").classList.remove("on"); }
+function showOnline(){
+  closeInfo(); closeOffline();
+  document.getElementById("lic_key").value = lic.key || "";
+  document.getElementById("licMsg").textContent = "";
+  document.getElementById("lmask").classList.add("on");
+}
+function closeLicense(){ document.getElementById("lmask").classList.remove("on"); }
+function openOffline(){
+  closeLicense();
+  document.getElementById("off_serial").value = lic.serial || "";
+  document.getElementById("off_key").value = document.getElementById("lic_key").value || lic.key || "";
+  document.getElementById("offMsg").textContent = "";
+  document.getElementById("omask").classList.add("on");
+}
+function closeOffline(){ document.getElementById("omask").classList.remove("on"); }
+function backToOnline(){ closeOffline(); showOnline(); }
+async function activateLicense(){
+  const msg = document.getElementById("licMsg");
+  msg.className = "hint"; msg.textContent = "Проверка ключа…";
+  try {
+    lic = await api("/api/license", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({key: document.getElementById("lic_key").value.trim()})});
+    paintLicense();
+    if (lic.activated) { showInfo(); return; }
+    msg.className = "err"; msg.textContent = lic.message || "Ключ не принят.";
+  } catch(e) { msg.className="err"; msg.textContent = e.message; }
+}
+async function activateOffline(){
+  const msg = document.getElementById("offMsg");
+  msg.className = "hint"; msg.textContent = "Проверка кода…";
+  try {
+    lic = await api("/api/license", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
+      secret: document.getElementById("lic_secret").value.trim(),
+      key: document.getElementById("off_key").value.trim(),
+      serial: document.getElementById("off_serial").value.trim()
+    })});
+    paintLicense();
+    if (lic.activated) { closeOffline(); showInfo(); return; }
+    msg.className = "err"; msg.textContent = lic.message || "Код не принят.";
+  } catch(e) { msg.className="err"; msg.textContent = e.message; }
+}
+setInterval(refreshProgress, 2000);
+reloadAll().catch(e => { document.getElementById("main").innerHTML = '<div class="banner"><div class="badge">1C</div><div><b>Служба пакета не отвечает</b><div class="hint">'+esc(e.message)+'</div></div></div>'; });
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+[app]
+displayname="Synology 1C Enterprise Backup"
+description="Резервное копирование конфигураций 1С"
+
+[locale]
+code="rus"

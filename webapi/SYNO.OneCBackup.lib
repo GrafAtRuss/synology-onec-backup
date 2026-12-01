@@ -1,0 +1,7 @@
+{
+  "SYNO.OneCBackup.Api": {
+    "path": "/webman/3rdparty/OneCBackup/api.cgi",
+    "auth": { "group": "admin" },
+    "methods": { "1": { "methods": ["relay"] } }
+  }
+}

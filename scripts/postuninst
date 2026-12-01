@@ -1,0 +1,22 @@
+#!/bin/sh
+find /usr/local/etc/nginx /usr/syno/share/nginx /etc/nginx /usr/syno/etc/nginx \
+  -name 'dsm.OneCBackup.conf' -delete 2>/dev/null || true
+rm -f /usr/syno/synoman/webapi/SYNO.OneCBackup.lib \
+  /usr/local/etc/rc.d/OneCBackup.sh
+rm -rf /usr/syno/synoman/webman/help/rus/OneCBackup /usr/syno/synoman/webman/help/enu/OneCBackup
+if [ -x /usr/syno/bin/pkgindexer_del ]; then
+  /usr/syno/bin/pkgindexer_del /var/packages/OneCBackup/target/ui/helptoc.conf >/dev/null 2>&1 || true
+fi
+nginx -s reload >/dev/null 2>&1 || /usr/syno/bin/synow3tool --nginx=reload >/dev/null 2>&1 || true
+VAR=/var/packages/OneCBackup/var
+if [ -d "$VAR" ]; then
+  for item in "$VAR"/* "$VAR"/.[!.]* "$VAR"/..?*; do
+    [ -e "$item" ] || continue
+    base=$(basename "$item")
+    if [ "$base" = "license.json" ] || [ "$base" = "platforms" ] || [ "$base" = "platforms.json" ]; then
+      continue
+    fi
+    rm -rf "$item"
+  done
+fi
+exit 0

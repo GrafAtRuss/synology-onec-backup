@@ -1,0 +1,18 @@
+#!/bin/sh
+mkdir -p /var/packages/OneCBackup/var/logs
+chmod 755 /var/packages/OneCBackup/target/bin/*.sh /var/packages/OneCBackup/target/bin/*.py /var/packages/OneCBackup/target/ui/api.cgi 2>/dev/null || true
+PY=""
+for c in /usr/bin/python3 /usr/local/bin/python3 /var/packages/Python3/target/bin/python3 /var/packages/Python3.11/target/bin/python3 /var/packages/Python3.10/target/bin/python3 /var/packages/python311/target/bin/python3 /var/packages/python310/target/bin/python3 /var/packages/python3/target/bin/python3; do
+  if [ -x "$c" ]; then PY="$c"; break; fi
+done
+if [ -z "$PY" ]; then
+  PY=$(ls /var/packages/Python*/target/bin/python3 /var/packages/python*/target/bin/python3 2>/dev/null | head -1)
+fi
+if [ -z "$PY" ]; then
+  PY=$(command -v python3 2>/dev/null)
+fi
+if [ -n "$PY" ]; then
+  echo "$PY" > /var/packages/OneCBackup/var/python.path
+  "$PY" /var/packages/OneCBackup/target/bin/install_hooks.py >>/var/packages/OneCBackup/var/nginx.log 2>&1 || true
+fi
+exit 0

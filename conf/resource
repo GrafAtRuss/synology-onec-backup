@@ -1,0 +1,16 @@
+{
+  "web-config": {
+    "nginx-static-config": {
+      "enable": [{
+        "type": "dsm",
+        "relpath": "ui/dsm.nginx.conf"
+      }]
+    }
+  },
+  "indexdb": {
+    "help-index": {
+      "conf-relpath": "ui/helptoc.conf",
+      "db-relpath": "indexdb/helpindexdb"
+    }
+  }
+}

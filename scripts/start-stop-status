@@ -1,0 +1,69 @@
+#!/bin/sh
+PIDFILE=/var/packages/OneCBackup/var/webui.pid
+APP=/var/packages/OneCBackup/target/bin/webui.py
+LOG=/var/packages/OneCBackup/var/webui.log
+export HOME=/var/packages/OneCBackup/var
+export USERPROFILE="$HOME"
+
+find_python() {
+  c=""
+  for c in /usr/bin/python3 /usr/local/bin/python3 \
+    /var/packages/Python3/target/bin/python3 \
+    /var/packages/Python3.11/target/bin/python3 \
+    /var/packages/Python3.10/target/bin/python3 \
+    /var/packages/python311/target/bin/python3 \
+    /var/packages/python310/target/bin/python3 \
+    /var/packages/python3/target/bin/python3
+  do
+    if [ -x "$c" ]; then
+      echo "$c"
+      return 0
+    fi
+  done
+  c=$(ls /var/packages/Python*/target/bin/python3 /var/packages/python*/target/bin/python3 2>/dev/null | head -1)
+  if [ -n "$c" ] && [ -x "$c" ]; then
+    echo "$c"
+    return 0
+  fi
+  command -v python3 2>/dev/null
+}
+
+case "$1" in
+  start)
+    mkdir -p "$HOME" /var/packages/OneCBackup/var/logs
+    chown -R OneCBackup:OneCBackup /var/packages/OneCBackup/var 2>/dev/null || true
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+      exit 0
+    fi
+    PY=$(find_python)
+    if [ -z "$PY" ]; then
+      echo "python3 не найден" >> "$LOG"
+      exit 1
+    fi
+    echo "$PY" > /var/packages/OneCBackup/var/python.path
+    echo "python: $PY euid=$(id -u)" >> "$LOG"
+    "$PY" /var/packages/OneCBackup/target/bin/install_hooks.py >>/var/packages/OneCBackup/var/nginx.log 2>&1 || true
+    touch "$LOG"
+    chown OneCBackup:OneCBackup "$LOG" /var/packages/OneCBackup/var/python.path 2>/dev/null || true
+    chmod 664 "$LOG" 2>/dev/null || true
+    nohup "$PY" "$APP" >> "$LOG" 2>&1 &
+    echo $! > "$PIDFILE"
+    chown OneCBackup:OneCBackup "$PIDFILE" 2>/dev/null || true
+    chmod 644 "$PIDFILE" 2>/dev/null || true
+    ;;
+  stop)
+    if [ -f "$PIDFILE" ]; then
+      kill "$(cat "$PIDFILE")" 2>/dev/null
+      sleep 1
+      kill -9 "$(cat "$PIDFILE")" 2>/dev/null
+      rm -f "$PIDFILE"
+    fi
+    ;;
+  status)
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+      exit 0
+    fi
+    exit 1
+    ;;
+esac
+exit 0

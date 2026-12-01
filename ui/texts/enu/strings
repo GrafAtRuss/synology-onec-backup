@@ -1,0 +1,6 @@
+[app]
+displayname="Synology 1C Enterprise Backup"
+description="1C configuration backup"
+
+[locale]
+code="enu"
