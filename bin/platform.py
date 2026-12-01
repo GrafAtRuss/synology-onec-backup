@@ -5,8 +5,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 
 VAR = "/var/packages/OneCBackup/var"
@@ -98,12 +100,27 @@ def _safe_join(root, name):
     return dest
 
 
-def _extract_tar(path, dest):
+def _tick(progress, pct, message):
+    if not progress:
+        return
+    try:
+        progress(int(pct), message)
+    except Exception:
+        pass
+
+
+def _extract_tar(path, dest, progress=None):
     with tarfile.open(path, "r:*") as tar:
+        members = []
         for member in tar.getmembers():
             target = _safe_join(dest, member.name)
             if not target or member.issym() or member.islnk():
                 continue
+            members.append((member, target))
+        total = sum(member.size for member, _target in members if member.isfile()) or 1
+        done = 0
+        last = -1
+        for member, target in members:
             if member.isdir():
                 os.makedirs(target, exist_ok=True)
                 continue
@@ -114,55 +131,80 @@ def _extract_tar(path, dest):
             if src is None:
                 continue
             with open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
+                shutil.copyfileobj(src, out, 1024 * 1024)
+            _drop_cache(target)
             if member.mode & 0o111:
                 os.chmod(target, 0o755)
+            done += member.size
+            pct = 8 + int(42 * done / total)
+            if pct != last:
+                last = pct
+                _tick(progress, pct, "Распаковка дистрибутива")
 
 
-def _extract_zip(path, dest):
+def _extract_zip(path, dest, progress=None):
     with zipfile.ZipFile(path) as archive:
-        for info in archive.infolist():
+        infos = archive.infolist()
+        total = sum(info.file_size for info in infos if not info.is_dir()) or 1
+        done = 0
+        last = -1
+        for info in infos:
             target = _safe_join(dest, info.filename)
-            if not target or info.is_dir():
-                if target and info.is_dir():
-                    os.makedirs(target, exist_ok=True)
+            if not target:
+                continue
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
                 continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with archive.open(info) as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
+                shutil.copyfileobj(src, out, 1024 * 1024)
+            _drop_cache(target)
+            done += info.file_size
+            pct = 8 + int(42 * done / total)
+            if pct != last:
+                last = pct
+                _tick(progress, pct, "Распаковка дистрибутива")
 
 
-def _extract_deb(path, dest):
-    data = open(path, "rb").read()
-    if not data.startswith(b"!<arch>\n"):
-        raise RuntimeError("Файл .deb повреждён")
-    pos = 8
-    blobs = {}
-    while pos + 60 <= len(data):
-        header = data[pos:pos + 60]
-        name = header[0:16].decode("ascii", "replace").strip()
-        try:
-            size = int(header[48:58].decode("ascii").strip() or "0")
-        except ValueError:
-            break
-        pos += 60
-        blobs[name] = data[pos:pos + size]
-        pos += size + (size % 2)
-    payload = None
-    payload_name = ""
-    for name, blob in blobs.items():
-        if name.startswith("data.tar"):
-            payload = blob
-            payload_name = name
-            break
-    if payload is None:
-        raise RuntimeError("В пакете .deb нет файлов платформы")
-    tmp = os.path.join(dest, ".data." + payload_name.replace("/", ""))
-    os.makedirs(dest, exist_ok=True)
-    with open(tmp, "wb") as handle:
-        handle.write(payload)
+def _extract_deb(path, dest, progress=None):
+    with open(path, "rb") as handle:
+        magic = handle.read(8)
+        if magic != b"!<arch>\n":
+            raise RuntimeError("Файл .deb повреждён")
+        payload_name = ""
+        payload_pos = 0
+        payload_size = 0
+        while True:
+            header = handle.read(60)
+            if len(header) < 60:
+                break
+            name = header[0:16].decode("ascii", "replace").strip()
+            try:
+                size = int(header[48:58].decode("ascii").strip() or "0")
+            except ValueError:
+                break
+            start = handle.tell()
+            if name.startswith("data.tar"):
+                payload_name = name
+                payload_pos = start
+                payload_size = size
+                break
+            handle.seek(size + (size % 2), os.SEEK_CUR)
+        if not payload_name:
+            raise RuntimeError("В пакете .deb нет файлов платформы")
+        tmp = os.path.join(dest, ".data." + re.sub(r"[^0-9A-Za-z.]+", "_", payload_name))
+        os.makedirs(dest, exist_ok=True)
+        handle.seek(payload_pos)
+        left = payload_size
+        with open(tmp, "wb") as out:
+            while left > 0:
+                blob = handle.read(min(1024 * 1024, left))
+                if not blob:
+                    break
+                out.write(blob)
+                left -= len(blob)
     try:
-        _extract_tar(tmp, dest)
+        _extract_tar(tmp, dest, progress)
     finally:
         try:
             os.remove(tmp)
@@ -170,25 +212,27 @@ def _extract_deb(path, dest):
             pass
 
 
-def _extract_run(path, dest):
+def _extract_run(path, dest, progress=None):
+    _tick(progress, 12, "Распаковка установщика")
     proc = subprocess.run(
         ["sh", path, "--noexec", "--target", dest],
-        capture_output=True, text=True, timeout=900)
+        capture_output=True, text=True, timeout=1800)
     if proc.returncode != 0 and not os.listdir(dest):
         raise RuntimeError("Не удалось раскрыть установщик .run")
+    _tick(progress, 48, "Распаковка установщика")
 
 
-def _extract_one(path, dest):
+def _extract_one(path, dest, progress=None):
     os.makedirs(dest, exist_ok=True)
     lower = path.lower()
     if lower.endswith(".deb"):
-        _extract_deb(path, dest)
+        _extract_deb(path, dest, progress)
     elif lower.endswith(".run"):
-        _extract_run(path, dest)
+        _extract_run(path, dest, progress)
     elif lower.endswith(".zip"):
-        _extract_zip(path, dest)
+        _extract_zip(path, dest, progress)
     elif lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar")):
-        _extract_tar(path, dest)
+        _extract_tar(path, dest, progress)
     else:
         raise RuntimeError("Нужен дистрибутив платформы: .run, .deb, .tar.gz или .zip")
 
@@ -237,17 +281,75 @@ def _find_named(dest, name):
     return hits
 
 
-def install(upload_path, original_name):
+def _drop_cache(path):
+    if not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _job_update(ident, **fields):
+    path = os.path.join(VAR, "platform-job.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        data = {}
+    if not isinstance(data, dict) or str(data.get("id")) != str(ident):
+        return
+    data.update(fields)
+    data["updated"] = time.time()
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def install_detached(upload_path, original_name, ident):
+    def progress(pct, message):
+        _job_update(ident, phase="extract", percent=max(0, min(100, int(pct))), message=message, ok=None)
+
+    try:
+        row = install(upload_path, original_name, progress)
+        _job_update(
+            ident,
+            phase="done",
+            percent=100,
+            ok=True,
+            message="Платформа %s готова. Её можно выбирать в заданиях." % (row.get("label") or ""),
+        )
+    except Exception as exc:
+        _job_update(ident, phase="error", percent=100, ok=False, message=str(exc) or "Не удалось подготовить платформу.")
+    finally:
+        try:
+            if upload_path:
+                os.remove(upload_path)
+        except OSError:
+            pass
+
+
+def install(upload_path, original_name, progress=None):
     stage = tempfile.mkdtemp(prefix="onec-plat-", dir=VAR)
     try:
+        _tick(progress, 6, "Распаковка дистрибутива")
         try:
-            _extract_one(upload_path, stage)
+            _extract_one(upload_path, stage, progress)
         except RuntimeError:
             raise
         except Exception:
             raise RuntimeError("Файл не похож на дистрибутив платформы 1С. Нужен полный setup-full для Linux: .run, .deb, .tar.gz или .zip.")
+        _tick(progress, 58, "Проверка сборки")
         binary = _find_binary(stage)
         if not binary:
+            _tick(progress, 62, "Проверка вложенных пакетов")
             _nested_debs(stage)
             binary = _find_binary(stage)
         if not binary:
@@ -275,6 +377,7 @@ def install(upload_path, original_name):
                 "Эта сборка не подойдёт: рядом с 1cv8 нет утилиты rac, без неё нельзя показать список баз. "
                 "Нужен полный дистрибутив Linux (setup-full), а не тонкий клиент и не отдельная серверная часть."
             )
+        _tick(progress, 82, "Подготовка файлов платформы")
         version = _guess_version(binary, original_name) or "без-номера"
         ident = "%s-%s" % (version, arch)
         root = os.path.dirname(binary)
@@ -315,6 +418,13 @@ def install(upload_path, original_name):
         rows.append(row)
         rows.sort(key=lambda item: item.get("version") or "")
         _write(rows)
+        _tick(progress, 100, "Платформа готова")
         return row
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 3 and sys.argv[1] == "--install":
+        install_detached(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")
+

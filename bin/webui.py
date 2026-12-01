@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 import datetime
+import errno
+import fcntl
 import glob
 import hashlib
 import json
 import os
 import pwd
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
-import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -92,13 +94,30 @@ def read_tasks():
 
 def write_tasks(tasks):
     lock_path = TASKS + ".lock"
-    with open(lock_path, "a") as lock:
+    lock = open(lock_path, "a")
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        tmp = TASKS + ".tmp"
+        try:
+            alive = set(str(item) for item in jobs.alive_ids())
+        except Exception:
+            alive = set()
+        current = {str(task.get("id")): task for task in read_tasks()}
+        for task in tasks:
+            old = current.get(str(task.get("id") or "")) or {}
+            fresh = old.get("last_status")
+            if fresh in ("ok", "error") and task.get("last_status") in ("run", "", None) and str(task.get("id") or "") not in alive:
+                task["last_status"] = fresh
+                if old.get("last_message"):
+                    task["last_message"] = old.get("last_message")
+                if old.get("last_run"):
+                    task["last_run"] = old.get("last_run")
+        tmp = "%s.%s.tmp" % (TASKS, os.getpid())
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(tasks, handle, ensure_ascii=False, indent=2)
         os.replace(tmp, TASKS)
+    finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
 
 
 def task_log_path(task_id):
@@ -224,6 +243,116 @@ def task_due(task, now):
     return (now.hour - hour) % repeat == 0
 
 
+def task_busy(task_id):
+    try:
+        alive = set(str(item) for item in jobs.alive_ids())
+    except Exception:
+        return False
+    return str(task_id or "") in alive
+
+
+def start_backup(task_id):
+    if task_busy(task_id):
+        return False
+    subprocess.Popen(
+        [os.path.join(TARGET, "bin/backup.sh"), str(task_id or "")],
+        env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
+    return True
+
+
+def _state_of(task_id):
+    path = os.path.join(VAR, "state", jobs._safe_id(task_id) + ".json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def heal_stuck():
+    try:
+        alive = set(str(item) for item in jobs.alive_ids())
+    except Exception:
+        return
+    now = time.time()
+    lock = open(TASKS + ".lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tasks = read_tasks()
+        changed = False
+        for task in tasks:
+            if task.get("last_status") != "run":
+                continue
+            tid = str(task.get("id") or "")
+            if tid in alive:
+                continue
+            state = _state_of(tid)
+            phase = state.get("phase") or ""
+            try:
+                updated = float(state.get("updated") or 0)
+            except (TypeError, ValueError):
+                updated = 0
+            if phase == "done":
+                task["last_status"] = "ok"
+                task["last_message"] = state.get("message") or "Готово без ошибок"
+                changed = True
+                continue
+            if not updated or now - updated < 120:
+                continue
+            task["last_status"] = "error"
+            task["last_message"] = state.get("message") or "Задание прервалось. Если копия уже лежит в папке, её можно восстановить."
+            changed = True
+        if not changed:
+            return
+        tmp = "%s.%s.tmp" % (TASKS, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(tasks, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, TASKS)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def collect_status():
+    try:
+        alive = set(str(item) for item in jobs.alive_ids())
+    except Exception:
+        alive = set()
+    folder = os.path.join(VAR, "state")
+    rows = []
+    if os.path.isdir(folder):
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                    row = json.load(handle)
+            except Exception:
+                continue
+            if not isinstance(row, dict):
+                continue
+            tid = str(row.get("task_id") or "")
+            phase = row.get("phase") or ""
+            row["running"] = tid in alive and phase not in ("done", "error")
+            rows.append(row)
+    active = [row for row in rows if row.get("running")]
+    primary = {}
+    if active:
+        primary = max(active, key=lambda row: row.get("updated") or 0)
+    elif rows:
+        primary = max(rows, key=lambda row: row.get("updated") or 0)
+    return {
+        "running": bool(active),
+        "jobs": rows,
+        "task_id": primary.get("task_id") or "",
+        "percent": int(primary.get("percent") or 0),
+        "phase": primary.get("phase") or "",
+        "message": primary.get("message") or "",
+        "updated": primary.get("updated") or 0,
+    }
+
+
 def scheduler_loop():
     last_file = os.path.join(VAR, "lastrun.json")
     next_license = 0
@@ -251,13 +380,17 @@ def scheduler_loop():
                 key = "%s:%s" % (task.get("id"), slot)
                 if done.get(key):
                     continue
+                if task_busy(task.get("id")):
+                    done[key] = True
+                    changed = True
+                    continue
                 done[key] = True
                 changed = True
-                subprocess.Popen([os.path.join(TARGET, "bin/backup.sh"), str(task.get("id") or "")], env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
+                start_backup(task.get("id"))
             if changed:
                 keys = list(done)[-200:]
                 done = {key: done[key] for key in keys}
-                tmp = last_file + ".tmp"
+                tmp = "%s.%s.tmp" % (last_file, os.getpid())
                 with open(tmp, "w", encoding="utf-8") as handle:
                     json.dump(done, handle)
                 os.replace(tmp, last_file)
@@ -338,6 +471,263 @@ def import_tasks(data):
     return {"ok": True, "msg": msg, "id": touched[0].get("id"), "count": len(touched), "archives": ready}
 
 
+CHUNK = 8 * 1024 * 1024
+MAX_PLATFORM = 8 * 1024 * 1024 * 1024
+PLATFORM_JOB = os.path.join(VAR, "platform-job.json")
+
+
+def _fmt_bytes(n):
+    n = float(n or 0)
+    if n >= 1024 ** 3:
+        return "%.2f ГБ" % (n / 1024 ** 3)
+    return "%.0f МБ" % (n / 1024 ** 2)
+
+
+def _free_bytes(path):
+    probe = path if os.path.isdir(path) else os.path.dirname(path) or "/"
+    st = os.statvfs(probe)
+    return st.f_bavail * st.f_frsize
+
+
+def _job_read():
+    try:
+        with open(PLATFORM_JOB, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _job_write(data):
+    os.makedirs(VAR, exist_ok=True)
+    data["updated"] = time.time()
+    tmp = "%s.%s.tmp" % (PLATFORM_JOB, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False)
+    os.replace(tmp, PLATFORM_JOB)
+
+
+def _job_busy(current):
+    phase = current.get("phase")
+    if phase not in ("upload", "extract"):
+        return False
+    age = time.time() - float(current.get("updated") or 0)
+    limit = 21600 if phase == "extract" else 900
+    return age < limit
+
+
+def begin_upload(name, size):
+    try:
+        size = int(size or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size <= 0 or size > MAX_PLATFORM:
+        return {"ok": False, "msg": "Нужен файл дистрибутива не больше 8 ГБ."}
+    os.makedirs(VAR, exist_ok=True)
+    try:
+        free = _free_bytes(VAR)
+    except OSError:
+        free = 0
+    need = int(size * 1.4) + 256 * 1024 * 1024
+    if free < need:
+        return {
+            "ok": False,
+            "msg": "На томе, куда установлен пакет, свободно %s, а для этого дистрибутива нужно около %s. Перенесите пакет на том с запасом места." % (_fmt_bytes(free), _fmt_bytes(need)),
+        }
+    current = _job_read()
+    if _job_busy(current):
+        return {"ok": False, "msg": "Уже идёт загрузка или распаковка другой платформы. Дождитесь окончания."}
+    ident = str(int(time.time() * 1000))
+    os.makedirs(INCOMING, exist_ok=True)
+    safe = re.sub(r"[^0-9A-Za-z._-]+", "_", os.path.basename(name or "platform.bin"))[-80:] or "platform.bin"
+    dest = os.path.join(INCOMING, "%s-%s" % (ident, safe))
+    fd = os.open(dest, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+    nospace = False
+    try:
+        allocated = False
+        if hasattr(os, "posix_fallocate"):
+            try:
+                os.posix_fallocate(fd, 0, size)
+                allocated = True
+            except OSError as exc:
+                if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                    nospace = True
+                elif exc.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                    raise
+        if not allocated and not nospace:
+            os.ftruncate(fd, size)
+    finally:
+        os.close(fd)
+    if nospace:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return {
+            "ok": False,
+            "msg": "На томе, куда установлен пакет, не хватает места для файла %s. Освободите место или перенесите пакет на том больше. Готовые копии баз при этом не трогаются." % _fmt_bytes(size),
+        }
+    _job_write({
+        "id": ident,
+        "phase": "upload",
+        "name": safe,
+        "original": os.path.basename(name or safe),
+        "size": size,
+        "received": 0,
+        "path": dest,
+        "percent": 0,
+        "message": "Загрузка",
+        "ok": None,
+    })
+    return {"ok": True, "id": ident, "chunk": CHUNK}
+
+
+def write_chunk(ident, offset, blob):
+    job = _job_read()
+    if str(job.get("id")) != str(ident) or job.get("phase") != "upload":
+        return {"ok": False, "msg": "Загрузка уже не идёт. Начните её ещё раз."}
+    path = job.get("path") or ""
+    incoming = os.path.realpath(INCOMING)
+    if not path or os.path.dirname(os.path.realpath(path)) != incoming:
+        return {"ok": False, "msg": "Файл загрузки не найден."}
+    size = int(job.get("size") or 0)
+    if offset < 0 or offset > size or offset + len(blob) > size:
+        return {"ok": False, "msg": "Сбой передачи файла. Начните загрузку ещё раз."}
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.lseek(fd, offset, os.SEEK_SET)
+        view = memoryview(blob)
+        done = 0
+        while done < len(view):
+            wrote = os.write(fd, view[done:])
+            if wrote <= 0:
+                raise OSError(errno.EIO, "короткая запись")
+            done += wrote
+        if hasattr(os, "posix_fadvise"):
+            try:
+                os.posix_fadvise(fd, offset, len(blob), os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+    received = max(int(job.get("received") or 0), offset + len(blob))
+    job["received"] = received
+    job["percent"] = int(received * 100 / size) if size else 0
+    job["message"] = "Загрузка"
+    _job_write(job)
+    return {"ok": True, "received": received}
+
+
+def _install_worker(job):
+    path = job.get("path") or ""
+
+    def progress(pct, message):
+        current = _job_read()
+        if str(current.get("id")) != str(job.get("id")):
+            return
+        current["phase"] = "extract"
+        current["percent"] = max(0, min(100, int(pct)))
+        current["message"] = message
+        _job_write(current)
+
+    try:
+        row = plats.install(path, job.get("original") or "", progress)
+        current = _job_read()
+        ready = bool(row.get("compatible"))
+        current["phase"] = "done" if ready else "error"
+        current["percent"] = 100
+        current["ok"] = ready
+        current["message"] = ("Платформа %s готова. Её можно выбирать в заданиях." % row.get("label")) if ready else "Эта сборка не подходит для этого NAS."
+        current["platforms"] = plats.list_public()
+        _job_write(current)
+    except Exception as exc:
+        current = _job_read()
+        current["phase"] = "error"
+        current["percent"] = 100
+        current["ok"] = False
+        current["message"] = str(exc) or "Не удалось подготовить платформу."
+        _job_write(current)
+    finally:
+        try:
+            if path:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def finish_upload(ident):
+    job = _job_read()
+    if str(job.get("id")) != str(ident):
+        return {"ok": False, "msg": "Загрузка не найдена. Начните её ещё раз."}
+    if job.get("phase") == "extract":
+        return {"ok": True, "msg": "Распаковка уже идёт."}
+    path = job.get("path") or ""
+    size = int(job.get("size") or 0)
+    if not os.path.isfile(path) or int(job.get("received") or 0) < size:
+        return {"ok": False, "msg": "Файл загружен не полностью. Повторите загрузку."}
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform.py")
+    proc = subprocess.Popen(
+        [sys.executable, script, "--install", path, job.get("original") or "", str(ident)],
+        cwd=os.path.dirname(script),
+        start_new_session=True,
+        env={
+            "HOME": VAR,
+            "USERPROFILE": VAR,
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": os.path.dirname(script),
+        },
+    )
+    job["phase"] = "extract"
+    job["percent"] = 2
+    job["message"] = "Проверка сборки и распаковка"
+    job["ok"] = None
+    job["pid"] = proc.pid
+    _job_write(job)
+    return {"ok": True, "msg": "Файл принят. Идёт распаковка, окно можно не закрывать."}
+
+
+def platform_status():
+    job = _job_read()
+    phase = job.get("phase") or ""
+    if phase == "extract":
+        try:
+            pid = int(job.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        alive = False
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except OSError:
+                alive = False
+        age = time.time() - float(job.get("updated") or 0)
+        if not alive and job.get("ok") is None and age > 8:
+            job = _job_read()
+            phase = job.get("phase") or ""
+            if phase == "extract":
+                phase = "error"
+                job["phase"] = "error"
+                job["ok"] = False
+                job["message"] = "Распаковка прервалась. Служба пакета при этом работает. Начните загрузку ещё раз."
+                _job_write(job)
+    if phase in ("upload", "extract") and not _job_busy(job):
+        phase = "error"
+        job["phase"] = "error"
+        job["ok"] = False
+        job["message"] = "Загрузка прервалась. Запустите её ещё раз."
+        _job_write(job)
+    return {
+        "ok": job.get("ok"),
+        "phase": phase,
+        "percent": int(job.get("percent") or 0),
+        "message": job.get("message") or "",
+        "received": int(job.get("received") or 0),
+        "size": int(job.get("size") or 0),
+        "platforms": plats.list_public() if phase in ("done", "error") else None,
+    }
+
+
 class H(BaseHTTPRequestHandler):
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -362,10 +752,14 @@ class H(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path == "/api/tasks":
+            heal_stuck()
             self._send(200, {"tasks": [masked(task) for task in read_tasks()], "platforms": plats.list_public()})
             return
         if path == "/api/platforms":
             self._send(200, {"platforms": plats.list_public()})
+            return
+        if path == "/api/platform/status":
+            self._send(200, platform_status())
             return
         if path == "/api/logs":
             q = parse_qs(urlparse(self.path).query)
@@ -378,15 +772,8 @@ class H(BaseHTTPRequestHandler):
             self._send(200, {"logs": text})
             return
         if path == "/api/status":
-            status = {"running": False, "percent": 0, "message": "", "phase": "", "task_id": ""}
-            path_status = os.path.join(VAR, "status.json")
-            if os.path.isfile(path_status):
-                try:
-                    with open(path_status, encoding="utf-8") as handle:
-                        status.update(json.load(handle))
-                except Exception:
-                    pass
-            self._send(200, status)
+            heal_stuck()
+            self._send(200, collect_status())
             return
         if path == "/api/browse":
             q = parse_qs(urlparse(self.path).query)
@@ -406,10 +793,23 @@ class H(BaseHTTPRequestHandler):
             self._send(503, {"ok": False, "error": "Файлы пакета изменены. Установите пакет заново из Центра пакетов."})
             return
         path = urlparse(self.path).path
+        if path == "/api/platform/chunk":
+            self._chunk()
+            return
         if path == "/api/platform":
             self._upload_platform()
             return
         data = self._body()
+        if path == "/api/platform/begin":
+            try:
+                size = int(data.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            self._send(200, begin_upload(data.get("name") or "", size))
+            return
+        if path == "/api/platform/finish":
+            self._send(200, finish_upload(data.get("id") or ""))
+            return
         if path == "/api/license":
             secret = (data.get("secret") or "").strip()
             hinted = (data.get("serial") or "").strip()
@@ -459,7 +859,9 @@ class H(BaseHTTPRequestHandler):
             self._send(200, import_tasks(data))
             return
         if path == "/api/backup":
-            subprocess.Popen([os.path.join(TARGET, "bin/backup.sh"), str(data.get("id") or "")], env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
+            if not start_backup(data.get("id") or ""):
+                self._send(200, {"ok": False, "msg": "Это задание уже выполняется."})
+                return
             self._send(200, {"ok": True, "msg": "Сохранение базы запущено"})
             return
         if path == "/api/bases":
@@ -552,73 +954,70 @@ class H(BaseHTTPRequestHandler):
         else:
             self._send(200, {"ok": False, "msg": text or "Не удалось подключиться к базе."})
 
-    def _upload_platform(self):
-        ctype = self.headers.get("Content-Type") or ""
+    def _read_exact(self, count):
+        buf = b""
+        while len(buf) < count:
+            chunk = self.rfile.read(min(1024 * 1024, count - len(buf)))
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+
+    def _chunk(self):
+        self.close_connection = True
+        q = parse_qs(urlparse(self.path).query)
+        ident = (q.get("id") or [""])[0]
+        try:
+            offset = int((q.get("offset") or ["0"])[0])
+        except ValueError:
+            offset = -1
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        match = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', ctype)
-        if not match or length <= 0 or length > 2800 * 1024 * 1024:
-            self._send(200, {"ok": False, "msg": "Выберите файл дистрибутива платформы 1С. Размер — до 2,5 ГБ."})
-            return
-        boundary = (match.group(1) or match.group(2) or "").strip().encode()
-        delim = b"\r\n--" + boundary
-        remaining = length
-        buf = b""
-        while b"\r\n\r\n" not in buf and remaining > 0 and len(buf) < 1024 * 256:
-            chunk = self.rfile.read(min(65536, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
-            buf += chunk
-        sep = buf.find(b"\r\n\r\n")
-        if sep < 0:
-            self._drain(remaining)
-            self._send(200, {"ok": False, "msg": "Не удалось принять файл."})
-            return
-        header = buf[:sep].decode("latin1", "replace")
-        found = re.search(r'filename="([^"]*)"', header)
-        filename = os.path.basename(found.group(1) if found else "platform.bin") or "platform.bin"
-        os.makedirs(INCOMING, exist_ok=True)
-        safe = re.sub(r"[^0-9A-Za-z._-]+", "_", filename)[-80:] or "platform.bin"
-        dest = os.path.join(INCOMING, "%s-%s" % (int(time.time()), safe))
-        data = buf[sep + 4:]
         try:
-            with open(dest, "wb") as out:
-                while True:
-                    idx = data.find(delim)
-                    if idx >= 0:
-                        out.write(data[:idx])
-                        self._drain(remaining)
-                        break
-                    keep = len(delim) + 8
-                    if len(data) > keep:
-                        out.write(data[:-keep])
-                        data = data[-keep:]
-                    if remaining <= 0:
-                        out.write(data.split(b"\r\n--")[0])
-                        break
-                    chunk = self.rfile.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        out.write(data.split(b"\r\n--")[0])
-                        break
-                    remaining -= len(chunk)
-                    data += chunk
-            row = plats.install(dest, filename)
-        except Exception as exc:
-            self._send(200, {"ok": False, "msg": "Не удалось подготовить платформу. %s" % exc})
-            return
-        finally:
+            if length <= 0 or length > CHUNK + 1024:
+                self._drain(max(0, length))
+                self._send(200, {"ok": False, "msg": "Слишком большая часть файла."})
+                return
+            blob = self._read_exact(length)
+            if len(blob) != length:
+                self._send(200, {"ok": False, "msg": "Часть файла оборвалась. Повторите загрузку."})
+                return
+            self._send(200, write_chunk(ident, offset, blob))
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+                msg = "На томе пакета закончилось место во время записи. Освободите место и начните загрузку ещё раз. Готовые копии баз не удаляются."
+            else:
+                msg = "Не удалось записать часть файла на том пакета. Начните загрузку ещё раз."
             try:
-                os.remove(dest)
-            except OSError:
+                self._send(200, {"ok": False, "msg": msg})
+            except Exception:
                 pass
-        if row.get("compatible"):
-            msg = "Платформа %s готова. Её можно выбирать в заданиях." % row.get("label")
-        else:
-            msg = "Эта сборка не подходит для этого NAS."
-        self._send(200, {"ok": bool(row.get("compatible")), "msg": msg, "platforms": plats.list_public()})
+        except Exception:
+            try:
+                self._send(200, {"ok": False, "msg": "Сбой приёма файла. Служба продолжает работать, начните загрузку ещё раз."})
+            except Exception:
+                pass
+
+    def setup(self):
+        BaseHTTPRequestHandler.setup(self)
+        try:
+            self.connection.settimeout(7200)
+        except Exception:
+            pass
+
+    def _upload_platform(self):
+        self.close_connection = True
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        try:
+            self.connection.shutdown(socket.SHUT_RD)
+        except Exception:
+            self._drain(length)
+        self._send(200, {"ok": False, "msg": "Обновите окно пакета и загрузите дистрибутив ещё раз: файл передаётся частями и не останавливает службу."})
 
     def _drain(self, remaining):
         while remaining > 0:

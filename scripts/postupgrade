@@ -1,5 +1,13 @@
 #!/bin/sh
 mkdir -p /var/packages/OneCBackup/var/logs
+keep=/tmp/OneCBackup.keep
+if [ -f "$keep/license.json" ]; then
+  cp -a "$keep/license.json" /var/packages/OneCBackup/var/license.json
+fi
+if [ -f "$keep/tasks.json" ]; then
+  cp -a "$keep/tasks.json" /var/packages/OneCBackup/var/tasks.json
+fi
+rm -rf "$keep"
 chmod 755 /var/packages/OneCBackup/target/bin/*.sh /var/packages/OneCBackup/target/bin/*.py /var/packages/OneCBackup/target/ui/api.cgi 2>/dev/null || true
 PY=""
 for c in /usr/bin/python3 /usr/local/bin/python3 /var/packages/Python3/target/bin/python3 /var/packages/Python3.11/target/bin/python3 /var/packages/Python3.10/target/bin/python3 /var/packages/python311/target/bin/python3 /var/packages/python310/target/bin/python3 /var/packages/python3/target/bin/python3; do

@@ -1,2 +1,9 @@
 #!/bin/sh
+# Старый postuninst при обновлении удаляет задания, но оставляет лицензию и платформы.
+# Копируем задания до этого шага и возвращаем их в postupgrade.
+keep=/tmp/OneCBackup.keep
+rm -rf "$keep"
+mkdir -p "$keep"
+cp -a /var/packages/OneCBackup/var/tasks.json "$keep/" 2>/dev/null || true
+cp -a /var/packages/OneCBackup/var/license.json "$keep/" 2>/dev/null || true
 exit 0

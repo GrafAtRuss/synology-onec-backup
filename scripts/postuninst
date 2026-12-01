@@ -8,12 +8,16 @@ if [ -x /usr/syno/bin/pkgindexer_del ]; then
   /usr/syno/bin/pkgindexer_del /var/packages/OneCBackup/target/ui/helptoc.conf >/dev/null 2>&1 || true
 fi
 nginx -s reload >/dev/null 2>&1 || /usr/syno/bin/synow3tool --nginx=reload >/dev/null 2>&1 || true
+# Обновление пакета не должно стирать платформы, задания и лицензию.
+if [ "$SYNOPKG_PKG_STATUS" = "UPGRADE" ]; then
+  exit 0
+fi
 VAR=/var/packages/OneCBackup/var
 if [ -d "$VAR" ]; then
   for item in "$VAR"/* "$VAR"/.[!.]* "$VAR"/..?*; do
     [ -e "$item" ] || continue
     base=$(basename "$item")
-    if [ "$base" = "license.json" ] || [ "$base" = "platforms" ] || [ "$base" = "platforms.json" ]; then
+    if [ "$base" = "license.json" ]; then
       continue
     fi
     rm -rf "$item"

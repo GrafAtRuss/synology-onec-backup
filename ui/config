@@ -2,7 +2,7 @@
     "Main.js": {
         "SYNO.SDS.OneCBackup.Instance": {
             "type": "app",
-            "version": "1.1.0",
+            "version": "1.2.0",
             "title": "Synology 1C Enterprise Backup & Restore",
             "desc": "Резервное копирование баз 1С",
             "icon": "images/icon_{0}.png",

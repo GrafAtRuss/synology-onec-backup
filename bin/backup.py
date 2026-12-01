@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import datetime
+import fcntl
 import glob
 import json
 import os
@@ -53,54 +54,173 @@ def notify(text):
         pass
 
 
+def _safe_id(task_id):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(task_id or "")) or "x"
+
+
+def pid_path(task_id):
+    return os.path.join(VAR, "run", _safe_id(task_id) + ".pid")
+
+
+def mark_running(task_id):
+    folder = os.path.join(VAR, "run")
+    os.makedirs(folder, exist_ok=True)
+    path = pid_path(task_id)
+    payload = ("%s\n%s\n" % (os.getpid(), task_id)).encode("utf-8")
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                pid = int(open(path, encoding="utf-8").read().splitlines()[0] or "0")
+            except Exception:
+                pid = 0
+            if _pid_alive(pid) and pid != os.getpid():
+                return False
+            try:
+                os.remove(path)
+            except OSError:
+                return False
+            continue
+        else:
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            return True
+    return False
+
+
+def clear_running(task_id):
+    path = pid_path(task_id)
+    try:
+        pid = int(open(path, encoding="utf-8").read().splitlines()[0] or "0")
+    except Exception:
+        return
+    if pid != os.getpid():
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def alive_ids():
+    folder = os.path.join(VAR, "run")
+    found = []
+    if not os.path.isdir(folder):
+        return found
+    for name in os.listdir(folder):
+        if not name.endswith(".pid"):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            lines = open(path, encoding="utf-8").read().splitlines()
+            pid = int(lines[0] or "0")
+            real = lines[1] if len(lines) > 1 else name[:-4]
+        except Exception:
+            pid, real = 0, name[:-4]
+        if _pid_alive(pid):
+            found.append(str(real))
+        else:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return found
+
+
 def set_status(**kw):
+    task_id = str(kw.get("task_id") or "")
     data = {
         "running": bool(kw.get("running")),
-        "task_id": str(kw.get("task_id") or ""),
+        "task_id": task_id,
         "percent": int(kw.get("percent") or 0),
         "phase": kw.get("phase") or "",
         "message": kw.get("message") or "",
         "updated": time.time(),
     }
     try:
-        os.makedirs(VAR, exist_ok=True)
-        tmp = STATUS + ".tmp"
+        folder = os.path.join(VAR, "state")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, _safe_id(task_id) + ".json")
+        tmp = "%s.%s.tmp" % (path, os.getpid())
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False)
-        os.replace(tmp, STATUS)
+        os.replace(tmp, path)
     except Exception:
         pass
 
 
 def update_task_result(task_id, status, message=""):
-    if not task_id or not os.path.isfile(TASKS):
+    if not task_id:
         return
+    lock = None
     try:
-        with open(TASKS, encoding="utf-8") as handle:
-            tasks = json.load(handle)
+        os.makedirs(VAR, exist_ok=True)
+        lock = open(TASKS + ".lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(TASKS, encoding="utf-8") as handle:
+                tasks = json.load(handle)
+        except Exception:
+            return
+        if not isinstance(tasks, list):
+            return
+        found = False
+        for task in tasks:
+            if str(task.get("id")) != str(task_id):
+                continue
+            task["last_status"] = status
+            task["last_message"] = (message or "")[:300]
+            if status in ("ok", "error", "run"):
+                task["last_run"] = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+            found = True
+            break
+        if not found:
+            return
+        tmp = "%s.%s.tmp" % (TASKS, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(tasks, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, TASKS)
     except Exception:
         return
-    changed = False
-    for task in tasks:
-        if str(task.get("id")) != str(task_id):
-            continue
-        task["last_status"] = status
-        task["last_message"] = message
-        if status in ("ok", "error"):
-            task["last_run"] = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
-        changed = True
-    if not changed:
-        return
-    tmp = TASKS + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(tasks, handle, ensure_ascii=False, indent=2)
-    os.replace(tmp, TASKS)
+    finally:
+        if lock is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            lock.close()
 
 
-def env_for(binary):
+def env_for(binary, task_id=""):
     env = os.environ.copy()
-    env["HOME"] = VAR
-    env["USERPROFILE"] = VAR
+    home = VAR
+    tmp = os.path.join(VAR, "tmp")
+    if task_id:
+        home = os.path.join(VAR, "runhome", _safe_id(task_id))
+        tmp = os.path.join(home, "tmp")
+    try:
+        os.makedirs(tmp, exist_ok=True)
+    except OSError:
+        home = VAR
+        tmp = VAR
+    env["HOME"] = home
+    env["USERPROFILE"] = home
+    env["TMPDIR"] = tmp
+    env["TMP"] = tmp
+    env["TEMP"] = tmp
     env["LANG"] = env.get("LANG") or "C.UTF-8"
     folder = os.path.dirname(binary)
     env["LD_LIBRARY_PATH"] = folder + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
@@ -135,7 +255,7 @@ def designer_cmd(task, binary, extra):
     return cmd
 
 
-def run_designer(cmd, binary, out_path, timeout, on_tick=None):
+def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
     try:
         os.remove(out_path)
     except OSError:
@@ -144,7 +264,7 @@ def run_designer(cmd, binary, out_path, timeout, on_tick=None):
     err_handle = open(err_path, "wb")
     try:
         proc = subprocess.Popen(
-            cmd, cwd=os.path.dirname(binary), env=env_for(binary),
+            cmd, cwd=os.path.dirname(binary), env=env_for(binary, task_id),
             stdout=subprocess.DEVNULL, stderr=err_handle)
         started = time.time()
         while True:
@@ -184,6 +304,8 @@ def human_1c(text, code):
     if "loading shared libraries" in low or "cannot open shared object" in low or "error while loading" in low:
         name = lib.group(1) if lib else "системной библиотеки"
         return "Платформа 1С не запустилась: на NAS нет %s. Нужен полный дистрибутив Linux (setup-full) той же архитектуры, что и этот NAS." % name
+    if "занят" in low or "уже открыт" in low or "exclusive" in low or ("конфигуратор" in low and "запущен" in low):
+        return "База уже открыта другим заданием или конфигуратором. Дождитесь его окончания."
     if "идентификац" in low or "неверное имя или пароль" in low or "authentication failed" in low or "user name or password" in low:
         return "Пользователь или пароль базы не подошли."
     if "информационная база не обнаружена" in low or "infobase not found" in low:
@@ -318,7 +440,7 @@ def list_server_bases(task, binary):
     user = task.get("cluster_user") or ""
     if user:
         auth = ["--cluster-user", user, "--cluster-pwd", task.get("cluster_pass") or ""]
-    env = env_for(binary)
+    env = env_for(binary, task.get("id") or "list")
     clusters = []
     used = agent
     last = ""
@@ -412,7 +534,7 @@ def backup_task(task):
         set_status(running=True, task_id=task.get("id"), percent=45, phase="dump", message="Выгрузка базы «%s» вместе с данными" % name)
 
     cmd = designer_cmd(task, binary, ["/DumpIB", dest, "/Out", out_path])
-    code, text = run_designer(cmd, binary, out_path, 14400, tick)
+    code, text = run_designer(cmd, binary, out_path, 14400, tick, task.get("id"))
     if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
         if os.path.isfile(dest) and os.path.getsize(dest) < 64:
             os.remove(dest)
@@ -438,7 +560,7 @@ def restore_job(job):
         set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Восстановление базы «%s»" % name)
 
     cmd = designer_cmd(job, binary, ["/RestoreIB", src, "/Out", out_path])
-    code, text = run_designer(cmd, binary, out_path, 14400, tick)
+    code, text = run_designer(cmd, binary, out_path, 14400, tick, task_id)
     if code != 0:
         raise RuntimeError(human_1c(text, code))
     log("База восстановлена вместе с данными")
@@ -591,7 +713,7 @@ def main():
             binary = require_platform(task)
             out_path = os.path.join(VAR, "test-connection.out")
             cmd = designer_cmd(task, binary, ["/DumpDBCfg", cfg, "/Out", out_path])
-            code, text = run_designer(cmd, binary, out_path, 180)
+            code, text = run_designer(cmd, binary, out_path, 180, None, task.get("id") or "test")
             ready = os.path.isfile(cfg) and os.path.getsize(cfg) > 32
             if code != 0 or not ready:
                 raise RuntimeError(human_1c(text, code))
@@ -619,27 +741,33 @@ def main():
             continue
         name = task.get("name") or "Задание"
         use_log(task.get("id"))
-        log("=== %s ===" % name)
-        update_task_result(task.get("id"), "run", "Выполняется")
+        if not mark_running(task.get("id")):
+            log("Задание «%s» уже выполняется, повторный запуск пропущен" % name)
+            continue
         try:
-            backup_task(task)
-        except Exception as exc:
-            rc = 1
-            log("Ошибка: %s" % exc)
-            notify("Задание «%s»: не удалось сохранить базу" % name)
-            update_task_result(task.get("id"), "error", "Готово с ошибками")
-            set_status(running=False, task_id=task.get("id"), percent=100, phase="error", message="Не удалось сохранить базу")
+            log("=== %s ===" % name)
+            update_task_result(task.get("id"), "run", "Выполняется")
+            try:
+                backup_task(task)
+            except Exception as exc:
+                rc = 1
+                log("Ошибка: %s" % exc)
+                notify("Задание «%s»: не удалось сохранить базу" % name)
+                update_task_result(task.get("id"), "error", "Готово с ошибками")
+                set_status(running=False, task_id=task.get("id"), percent=100, phase="error", message="Не удалось сохранить базу")
+                try:
+                    write_task_book(task)
+                except Exception:
+                    pass
+                continue
+            notify("Задание «%s»: база сохранена" % name)
+            update_task_result(task.get("id"), "ok", "Готово без ошибок")
             try:
                 write_task_book(task)
-            except Exception:
-                pass
-            continue
-        notify("Задание «%s»: база сохранена" % name)
-        update_task_result(task.get("id"), "ok", "Готово без ошибок")
-        try:
-            write_task_book(task)
-        except Exception as exc:
-            log("Не удалось записать файл задания рядом с копиями: %s" % exc)
+            except Exception as exc:
+                log("Не удалось записать файл задания рядом с копиями: %s" % exc)
+        finally:
+            clear_running(task.get("id"))
     return rc
 
 

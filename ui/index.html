@@ -47,23 +47,31 @@ pre.log { background:#1e1e1e; color:#d6d6d6; padding:10px; border-radius:4px; ma
 .prog-bar.ok { background:#2f9e44; }
 .mask { position:fixed; inset:0; background:rgba(0,0,0,.35); display:none; align-items:center; justify-content:center; z-index:20; }
 .mask.on { display:flex; }
-.wiz { width:760px; max-width:calc(100vw - 32px); background:#fff; border-radius:4px; box-shadow:0 12px 40px rgba(0,0,0,.28); overflow:hidden; }
+.wiz { width:760px; max-width:calc(100vw - 32px); background:#fff; border-radius:4px; box-shadow:0 12px 40px rgba(0,0,0,.28); overflow:hidden; display:flex; flex-direction:column; }
 .wiz.wide { width:940px; }
-.wiz-body { display:flex; min-height:440px; }
-.rail { width:188px; flex:none; background:#f6f7f9; border-right:1px solid #e5e7eb; padding:8px 0; }
-.rail div { padding:9px 14px; color:#6b7280; font-size:12px; border-left:3px solid transparent; }
-.rail div.on { background:#e8f3fc; color:#0576e8; font-weight:700; border-left-color:#0576e8; }
-.wiz .wiz-body .inner { flex:1; max-height:62vh; }
+.wiz-body { display:flex; flex:none; height:460px; overflow:hidden; }
+.rail { width:188px; flex:none; background:#f6f7f9; border-right:1px solid #e5e7eb; padding:8px 0; overflow:auto; }
+.rail button { display:block; width:100%; text-align:left; padding:9px 14px; color:#6b7280; font-size:12px; border:none; border-left:3px solid transparent; background:transparent; cursor:pointer; }
+.rail button.on { background:#e8f3fc; color:#0576e8; font-weight:700; border-left-color:#0576e8; }
+.wiz .wiz-body .inner { position:relative; flex:1; min-width:0; height:460px; max-height:460px; padding:0; overflow:hidden; display:block; }
 .wiz h2 { margin:0; background:var(--blue); color:#fff; font-size:15px; font-weight:600; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; }
 .wiz h2 button { background:none; border:none; color:#fff; font-size:18px; cursor:pointer; }
-.wiz .inner { padding:16px 18px 8px; max-height:62vh; overflow:auto; }
+.wiz .inner { padding:16px 18px 8px; overflow:auto; max-height:calc(100vh - 180px); }
+.wiz label { margin:6px 0 2px; }
+.step { display:none !important; }
+.step.on { display:block !important; }
+.wiz-body .step.on { position:absolute; inset:0; overflow:hidden; padding:14px 18px 8px; }
 .wiz .actions { display:flex; justify-content:flex-end; gap:8px; padding:12px 16px; background:#f7f8fa; border-top:1px solid var(--line); }
 label { display:block; margin:10px 0 4px; font-weight:600; }
 input, select, textarea { width:100%; max-width:460px; border:1px solid #cfd4da; border-radius:3px; padding:6px 8px; font-size:13px; }
 .hint { color:var(--muted); margin-top:6px; }
 .err { color:#c0392b; white-space:pre-wrap; margin-top:8px; }
-.step { display:none; }
-.step.on { display:block; }
+.step { display:none !important; }
+.step.on { display:block !important; }
+.wiz-body .step.on { position:absolute; inset:0; overflow:hidden; padding:14px 18px 8px; }
+.hb-note { margin:0 0 8px 24px; background:#f7f8fa; border:1px solid #e5e7eb; padding:8px 12px; max-height:120px; overflow:auto; }
+.cols { display:grid; grid-template-columns:1fr 1fr; gap:4px 22px; align-items:start; }
+.cols input, .cols select { max-width:none; }
 .tree { border:1px solid #d0d4da; background:#fff; max-width:560px; }
 .tree-head { display:flex; align-items:center; justify-content:space-between; height:36px; padding:0 10px; background:#f5f6f8; border-bottom:1px solid #e3e5e8; }
 .tree-body { max-height:220px; overflow:auto; }
@@ -76,7 +84,7 @@ input, select, textarea { width:100%; max-width:460px; border:1px solid #cfd4da;
 .hb-label { margin:16px 0 6px; font-weight:600; }
 .hb-check, .hb-radio { display:flex; align-items:center; gap:8px; margin:8px 0; font-weight:400; }
 .hb-indent { margin:0 0 8px 24px; }
-.hb-note { margin:0 0 8px 24px; background:#f7f8fa; border:1px solid #e5e7eb; padding:8px 12px; }
+.hb-note { margin:0 0 8px 24px; background:#f7f8fa; border:1px solid #e5e7eb; padding:8px 12px; max-height:120px; overflow:auto; }
 .hb-num { width:72px; display:inline-block; }
 .plat { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:8px 0; border-bottom:1px solid #f0f1f3; }
 .wiz.sheet { width:880px; height:min(78vh,680px); display:flex; flex-direction:column; }
@@ -113,28 +121,34 @@ input, select, textarea { width:100%; max-width:460px; border:1px solid #cfd4da;
       <div class="rail" id="wizRail"></div>
       <div class="inner">
       <div class="step on" id="s1">
-        <label>Имя задания</label><input id="w_name" placeholder="Бухгалтерия">
-        <label>Платформа 1С</label><select id="w_plat"></select>
-        <div class="hint">Список берётся из загруженных полных дистрибутивов. Если нужной версии нет, закройте мастер и откройте платформы.</div>
-        <label class="hb-radio"><input type="radio" name="kind" value="server" checked onchange="toggleKind()"> Серверная база</label>
-        <label class="hb-radio"><input type="radio" name="kind" value="file" onchange="toggleKind()"> Файловая база на этом NAS</label>
-        <div id="kindServer">
-          <label>Адрес сервера 1С</label><input id="w_host" placeholder="192.168.1.20">
-          <label>Порт информационной базы</label><input id="w_port" value="1541">
-          <label>Порт агента кластера</label><input id="w_agent" value="1540">
-          <div class="hint">Обычно 1541 и 1540. Имя базы на этом шаге не указывается.</div>
-          <label class="hb-check"><input type="checkbox" id="cluOn" onchange="document.getElementById('cluBox').style.display=this.checked?'block':'none'"> На кластере задан администратор</label>
-          <div id="cluBox" style="display:none">
-            <label>Администратор кластера</label><input id="w_cuser">
-            <label>Пароль администратора</label><input id="w_cpass" type="password">
+        <div class="cols">
+          <div>
+            <label>Имя задания</label><input id="w_name" placeholder="Бухгалтерия">
+            <label>Платформа 1С</label><select id="w_plat"></select>
+            <div class="hint">Список берётся из загруженных полных дистрибутивов. Если нужной версии нет, закройте мастер и откройте платформы.</div>
+            <label class="hb-radio"><input type="radio" name="kind" value="server" checked onchange="toggleKind()"> Серверная база</label>
+            <label class="hb-radio"><input type="radio" name="kind" value="file" onchange="toggleKind()"> Файловая база на этом NAS</label>
+            <div id="kindFile" style="display:none">
+              <div class="hint">После входа откроется список файловых баз, найденных на томах NAS.</div>
+            </div>
+          </div>
+          <div>
+            <div id="kindServer">
+              <label>Адрес сервера 1С</label><input id="w_host" placeholder="192.168.1.20">
+              <label>Порт информационной базы</label><input id="w_port" value="1541">
+              <label>Порт агента кластера</label><input id="w_agent" value="1540">
+              <div class="hint">Обычно 1541 и 1540. Имя базы на этом шаге не указывается.</div>
+              <label class="hb-check"><input type="checkbox" id="cluOn" onchange="document.getElementById('cluBox').style.display=this.checked?'block':'none'"> На кластере задан администратор</label>
+              <div id="cluBox" style="display:none">
+                <label>Администратор кластера</label><input id="w_cuser">
+                <label>Пароль администратора</label><input id="w_cpass" type="password">
+              </div>
+            </div>
+            <label>Пользователь базы</label><input id="w_user">
+            <label>Пароль базы</label><input id="w_pass" type="password">
+            <div id="connMsg" class="hint">Нажмите «Далее»: откроется следующее окно со списком баз.</div>
           </div>
         </div>
-        <div id="kindFile" style="display:none">
-          <div class="hint">После входа откроется список файловых баз, найденных на томах NAS.</div>
-        </div>
-        <label>Пользователь базы</label><input id="w_user">
-        <label>Пароль базы</label><input id="w_pass" type="password">
-        <div id="connMsg" class="hint">Нажмите «Далее»: пакет войдёт на сервер и откроет отдельное окно со списком баз.</div>
       </div>
       <div class="step" id="s2">
         <div class="tree">
@@ -226,7 +240,7 @@ input, select, textarea { width:100%; max-width:460px; border:1px solid #cfd4da;
   <div class="wiz" style="width:560px">
     <h2>Платформы 1С<button type="button" onclick="closePlatforms()">×</button></h2>
     <div class="inner">
-      <p class="hint" style="margin-top:0">Загрузите полный дистрибутив платформы Linux (setup-full): файл .run, .deb, .tar.gz или .zip. Тонкий клиент и сборка для другого процессора не принимаются. Можно хранить несколько версий, в задании выбирается одна.</p>
+      <p class="hint" style="margin-top:0">Загрузите полный дистрибутив платформы Linux (setup-full) до 8 ГБ: файл .run, .deb, .tar.gz или .zip. Он передаётся частями, служба при этом не останавливается. Тонкий клиент и сборка для другого процессора не принимаются.</p>
       <div id="platList"></div>
       <div class="prog" id="upProg" style="display:none">
         <div class="prog-top"><span id="upMsg">Загрузка</span><b id="upPct">0%</b></div>
@@ -339,9 +353,11 @@ async function api(path, opts){
 }
 
 function taskState(t){
-  if (live.running && String(live.task_id)===String(t.id)) return "run";
+  const job = ((live && live.jobs) || []).find(j => String(j.task_id)===String(t.id));
+  if (job && job.running) return "run";
   if (t.last_status==="ok") return "ok";
   if (t.last_status==="error") return "bad";
+  if (t.last_status==="run") return "run";
   return "never";
 }
 function stateTitle(t){
@@ -529,10 +545,19 @@ function openWiz(src){
 }
 function closeWiz(){ document.getElementById("mask").classList.remove("on"); }
 function showStep(){
-  for (let i=1;i<=5;i++) document.getElementById("s"+i).classList.toggle("on", i===step);
-  document.getElementById("wizTitle").textContent = "Мастер резервирования — " + WIZ[step-1];
-  document.getElementById("wizRail").innerHTML = WIZ.map((title,i) => '<div class="'+(i+1===step?"on":"")+'">'+(i+1)+". "+title+"</div>").join("");
+  for (let i=1;i<=5;i++){
+    const el = document.getElementById("s"+i);
+    const on = i===step;
+    el.classList.toggle("on", on);
+    el.hidden = !on;
+    el.style.setProperty("display", on ? "block" : "none", "important");
+  }
+  document.getElementById("wizTitle").textContent = "Шаг " + step + " из " + WIZ.length + ". " + WIZ[step-1];
+  document.getElementById("wizRail").innerHTML = WIZ.map((title,i) => '<button type="button" class="'+(i+1===step?"on":"")+'" onclick="goStep('+(i+1)+')">'+(i+1)+". "+title+"</button>").join("");
   document.getElementById("wizNext").textContent = step===5 ? "Готово" : "Далее";
+}
+function goStep(n){
+  if (n >= 1 && n < step) { step = n; showStep(); }
 }
 function wizPrev(){ if (step>1){ step--; showStep(); } else closeWiz(); }
 function wizNext(){
@@ -804,36 +829,90 @@ async function uploadPlatform(input){
     if (n >= 1048576) return (n/1048576).toFixed(1) + " МБ";
     return Math.max(1, Math.round(n/1024)) + " КБ";
   }
+  function paint(loaded){
+    const p = Math.max(0, Math.min(99, Math.round(loaded * 100 / file.size)));
+    bar.style.width = p + "%";
+    pct.textContent = p + "%";
+    label.textContent = "Загрузка " + nice(loaded) + " из " + nice(file.size);
+  }
   try {
-    const d = await new Promise(function(resolve, reject){
-      const xhr = new XMLHttpRequest();
-      const fd = new FormData();
-      fd.append("file", file, file.name);
-      xhr.open("POST", API + "/api/platform");
-      xhr.withCredentials = true;
-      xhr.upload.onprogress = function(ev){
-        if (!ev.lengthComputable) return;
-        const p = Math.max(0, Math.min(100, Math.round(ev.loaded * 100 / ev.total)));
+    const begin = await api("/api/platform/begin", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({name: file.name, size: file.size})});
+    if (!begin.ok) {
+      msg.className = "err";
+      msg.textContent = begin.msg || "Файл не принят.";
+      bar.className = "prog-bar err";
+      return;
+    }
+    const chunk = begin.chunk || (8 * 1024 * 1024);
+    let offset = 0;
+    while (offset < file.size) {
+      const end = Math.min(file.size, offset + chunk);
+      const blob = file.slice(offset, end);
+      const sent = offset;
+      let attempt = 0;
+      let accepted = false;
+      let lastErr = null;
+      while (attempt < 3 && !accepted) {
+        try {
+          await new Promise(function(resolve, reject){
+            const xhr = new XMLHttpRequest();
+            xhr.open("POST", API + "/api/platform/chunk?id=" + encodeURIComponent(begin.id) + "&offset=" + sent);
+            xhr.withCredentials = true;
+            xhr.timeout = 180000;
+            xhr.setRequestHeader("Content-Type", "application/octet-stream");
+            xhr.upload.onprogress = function(ev){
+              if (!ev.lengthComputable) return;
+              paint(sent + ev.loaded);
+            };
+            xhr.onload = function(){
+              let data = {};
+              try { data = JSON.parse(xhr.responseText || "{}"); }
+              catch(e) { reject(new Error("Служба не подтвердила эту часть файла. Загрузка остановлена, пакет продолжает работать.")); return; }
+              if (!data.ok) { reject(new Error(data.msg || "Сбой передачи файла")); return; }
+              resolve();
+            };
+            xhr.onerror = function(){ reject(new Error("Связь оборвалась во время записи файла. Если на томе пакета мало места, освободите его и начните загрузку ещё раз.")); };
+            xhr.ontimeout = function(){ reject(new Error("Том долго не принимал часть файла. Начните загрузку ещё раз.")); };
+            xhr.send(blob);
+          });
+          accepted = true;
+        } catch (err) {
+          lastErr = err;
+          attempt += 1;
+          if (attempt < 3) await new Promise(function(r){ setTimeout(r, 1000 * attempt); });
+        }
+      }
+      if (!accepted) throw lastErr;
+      offset = end;
+      paint(offset);
+    }
+    label.textContent = "Проверка сборки и распаковка";
+    bar.style.width = "100%";
+    pct.textContent = "100%";
+    bar.className = "prog-bar";
+    const fin = await api("/api/platform/finish", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: begin.id})});
+    if (!fin.ok) throw new Error(fin.msg || "Не удалось начать распаковку");
+    let result = null;
+    for (let i = 0; i < 900; i++) {
+      const d = await api("/api/platform/status");
+      const p = Math.max(0, Math.min(100, Number(d.percent) || 0));
+      if (d.phase === "extract") {
         bar.style.width = p + "%";
         pct.textContent = p + "%";
-        label.textContent = "Загрузка " + nice(ev.loaded) + " из " + nice(ev.total);
-        if (p >= 100) {
-          label.textContent = "Файл загружен. Проверка сборки и распаковка…";
-          bar.className = "prog-bar ok";
-        }
-      };
-      xhr.onload = function(){
-        let data = {};
-        try { data = JSON.parse(xhr.responseText || "{}"); } catch(e) { reject(new Error("Служба пакета не ответила")); return; }
-        resolve(data);
-      };
-      xhr.onerror = function(){ reject(new Error("Не удалось загрузить файл. Проверьте свободное место на томе пакета.")); };
-      xhr.send(fd);
-    });
-    if (d.platforms) { platforms = d.platforms; renderPlats(); }
-    msg.className = d.ok ? "hint" : "err";
-    msg.textContent = d.msg || (d.ok ? "Платформа готова." : "Платформа не принята.");
-    if (!d.ok) { bar.className = "prog-bar err"; }
+        label.textContent = d.message || "Распаковка";
+        bar.className = "prog-bar";
+      }
+      if (d.phase === "done" || d.phase === "error") { result = d; break; }
+      await new Promise(function(r){ setTimeout(r, 800); });
+    }
+    if (!result) throw new Error("Распаковка ещё идёт. Откройте это окно через минуту.");
+    if (result.platforms) { platforms = result.platforms; renderPlats(); }
+    msg.className = result.ok ? "hint" : "err";
+    msg.textContent = result.message || (result.ok ? "Платформа готова." : "Платформа не принята.");
+    bar.className = result.ok ? "prog-bar ok" : "prog-bar err";
+    bar.style.width = "100%";
+    pct.textContent = "100%";
+    label.textContent = result.ok ? "Готово" : "Не принята";
   } catch(e) {
     msg.className = "err";
     msg.textContent = e.message;
@@ -883,10 +962,11 @@ async function doRestore(){
 async function refreshProgress(){
   try {
     const d = await api("/api/status");
-    const stopped = sawRun && d && !d.running;
+    const prev = live && live.jobs ? live.jobs : [];
     live = d || live;
-    sawRun = !!(d && d.running);
-    if (stopped) {
+    const jobs = (d && d.jobs) || [];
+    const finished = prev.some(j => j.running && !jobs.some(n => n.running && String(n.task_id)===String(j.task_id)));
+    if (finished) {
       const all = await api("/api/tasks");
       tasks = all.tasks || tasks;
       platforms = all.platforms || platforms;
@@ -895,20 +975,22 @@ async function refreshProgress(){
     if (!selected) return;
     const box = document.getElementById("prog");
     if (!box) return;
-    const mine = !d.task_id || String(d.task_id)===String(selected);
-    if (d.running || stopped) {
+    const job = jobs.find(j => String(j.task_id)===String(selected));
+    if (!job) { box.style.display = "none"; return; }
+    const fresh = (Date.now()/1000 - (job.updated || 0)) < 1200;
+    if (job.running) {
       const logs = await api("/api/logs?id="+encodeURIComponent(selected));
       const n = document.getElementById("log");
       if (n && logs.logs) { n.textContent = logs.logs; n.scrollTop = n.scrollHeight; }
     }
-    if (!mine || (!d.running && !stopped)) { box.style.display = "none"; return; }
+    if (!job.running && !fresh) { box.style.display = "none"; return; }
     box.style.display = "block";
-    const pct = Math.max(0, Math.min(100, Number(d.percent)||0));
+    const pct = Math.max(0, Math.min(100, Number(job.percent)||0));
     const bar = document.getElementById("progBar");
     bar.style.width = pct+"%";
-    bar.className = "prog-bar" + (d.phase==="error" ? " err" : (!d.running ? " ok" : ""));
+    bar.className = "prog-bar" + (job.phase==="error" ? " err" : (!job.running ? " ok" : ""));
     document.getElementById("progPct").textContent = pct+"%";
-    document.getElementById("progMsg").textContent = d.message || (d.running ? "Выполняется" : "Готово");
+    document.getElementById("progMsg").textContent = job.message || (job.running ? "Выполняется" : "Готово");
   } catch(e) {}
 }
 function openLicense(){
