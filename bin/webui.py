@@ -943,7 +943,7 @@ class H(BaseHTTPRequestHandler):
         try:
             proc = subprocess.run(
                 [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup.py"), "--test", req],
-                capture_output=True, text=True, timeout=200,
+                capture_output=True, text=True, timeout=540,
                 env={"HOME": VAR, "USERPROFILE": VAR, "PATH": os.environ.get("PATH", "")})
         except subprocess.TimeoutExpired:
             self._send(200, {"ok": False, "msg": "База не ответила за отведённое время."})

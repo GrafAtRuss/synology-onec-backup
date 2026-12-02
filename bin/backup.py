@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import signal
 import subprocess
 import sys
 import time
@@ -302,7 +303,7 @@ def _param_text(value):
 
 def _write_designer_file(lines):
     path = os.path.join(_param_dir(), "designer-%s-%s.par" % (os.getpid(), binascii.hexlify(os.urandom(8)).decode()))
-    with open(path, "w", encoding="utf-8-sig", newline="\n") as handle:
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
     try:
         os.chmod(path, 0o600)
@@ -342,7 +343,7 @@ def _cmd_items(cmd):
 
 
 def designer_cmd(task, binary, extra):
-    lines = ["DESIGNER", "/DisableStartupDialogs", "/DisableStartupMessages", "/WA-"]
+    lines = []
     kind = task.get("ib_kind") or "server"
     if kind == "file":
         lines.append("/F" + _param_text(task.get("file_path") or ""))
@@ -357,7 +358,15 @@ def designer_cmd(task, binary, extra):
     for item in extra:
         text = str(item)
         lines.append(_param_text(text) if any(ch in text for ch in ' \t') else text)
-    return [binary, "/@" + _write_designer_file(lines)]
+    return [
+        binary,
+        "DESIGNER",
+        "/DisableStartupDialogs",
+        "/DisableStartupMessages",
+        "/AppAutoCheckVersion-",
+        "/WA-",
+        "@" + _write_designer_file(lines),
+    ]
 
 
 def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
@@ -461,6 +470,16 @@ def _start_xvfb(env):
     return ready_env, (proc, log_handle)
 
 
+def _stop_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, fallback=""):
     try:
         os.remove(out_path)
@@ -477,7 +496,7 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
     try:
         proc = subprocess.Popen(
             argv, cwd=os.path.dirname(binary), env=env,
-            stdout=subprocess.DEVNULL, stderr=err_handle)
+            stdout=subprocess.DEVNULL, stderr=err_handle, start_new_session=True)
         started = time.time()
         while True:
             code = proc.poll()
@@ -487,7 +506,7 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
                 err_handle.flush()
                 return code, combined_text(out_path, err_path)
             if time.time() - started > timeout:
-                proc.kill()
+                _stop_group(proc)
                 err_handle.flush()
                 return 124, combined_text(out_path, err_path) or "Превышено время ожидания платформы 1С"
             time.sleep(2)
@@ -1311,7 +1330,7 @@ def main():
             binary = require_platform(task)
             out_path = os.path.join(VAR, "test-connection.out")
             cmd = designer_cmd(task, binary, ["/DumpDBCfg", cfg, "/Out", out_path])
-            code, text = run_designer(cmd, binary, out_path, 180, None, task.get("id") or "test")
+            code, text = run_designer(cmd, binary, out_path, 480, None, task.get("id") or "test")
             ready = os.path.isfile(cfg) and os.path.getsize(cfg) > 32
             if code != 0 or not ready:
                 raise RuntimeError(human_1c(text, code))

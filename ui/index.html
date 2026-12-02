@@ -617,7 +617,7 @@ async function proveBase(){
   const msg = document.getElementById("baseMsg");
   if (!ib || !(ib.name || ib.path)) { msg.className="err"; msg.textContent = "Выберите базу из списка."; return; }
   msg.className = "hint";
-  msg.textContent = "Проверка подключения к «" + (ib.name || ib.path) + "»…";
+  msg.textContent = "Вход в базу «" + (ib.name || ib.path) + "». Для большой базы это может занять несколько минут.";
   const body = authBody();
   if (kindNow()==="file") body.file_path = ib.path;
   else body.ib_name = ib.name;
