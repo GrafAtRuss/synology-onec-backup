@@ -654,14 +654,30 @@ def run_rac(rac, args, env, host_map=None, fallback=""):
 
 def _bases_from(text):
     bases = []
+    seen = set()
     for block in parse_rac(text):
-        if "infobase" not in block:
-            continue
-        name = block.get("name") or ""
+        name = block.get("name") or block.get("infobase-name") or ""
         if not name:
             continue
-        bases.append({"name": name, "descr": block.get("descr") or "", "path": ""})
+        if "infobase" not in block and not any(key in block for key in ("descr", "description", "dbms", "db-name")):
+            continue
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        bases.append({"name": name, "descr": block.get("descr") or block.get("description") or "", "path": ""})
     return bases
+
+
+def _rac_help(text):
+    low = (text or "").lower()
+    return (
+        "использование:" in low
+        or "usage:" in low
+        or "дополнительные команды" in low
+        or "\ncommands:" in low
+        or low.strip().startswith("commands:")
+        or _option_rejected(text)
+    )
 
 
 def _rac_tail(text):
@@ -770,8 +786,8 @@ def list_server_bases(task, binary):
             )
         ports = open_ports
     host_map = {}
-    clusters = []
-    used = ports[0]
+    found = []
+    seen = set()
     last = ""
     for port in ports:
         addr = "%s:%s" % (host, port)
@@ -789,49 +805,58 @@ def list_server_bases(task, binary):
                 _code, text = run_rac(rac, ["cluster", "list"] + agent_auth + [addr], env, host_map, ip)
             last = text
             clusters = [block for block in parse_rac(text) if block.get("cluster")]
-        if clusters:
-            used = port
-            break
-        if fresh:
-            break
-    if not clusters:
+        _note_cluster_hosts(clusters, host, ip, host_map)
+        for block in clusters:
+            uid = block.get("cluster")
+            if uid and (port, uid) not in seen:
+                seen.add((port, uid))
+                found.append((port, uid))
+    if not found:
         raise RuntimeError(_cluster_error(last, host))
-    _note_cluster_hosts(clusters, host, ip, host_map)
-    cluster = clusters[0]["cluster"]
-    addr = "%s:%s" % (host, used)
-    forms = [
-        ["infobase", "summary", "--cluster=%s" % cluster] + auth + [addr],
-        ["infobase", "--cluster=%s" % cluster] + auth + ["summary", addr],
-        ["infobase", "summary", "list", "--cluster=%s" % cluster] + auth + [addr],
-    ]
-    text = ""
     bases = []
-    summary_args = forms[0]
-    for args in forms:
-        summary_args = args
-        _code, text = run_rac(rac, args, env, host_map, ip)
-        bases = _bases_from(text)
-        if bases or not _option_rejected(text):
+    known = set()
+    last_err = ""
+    for port, cluster in found:
+        addr = "%s:%s" % (host, port)
+        opt = ["--cluster=%s" % cluster] + auth
+        forms = [
+            ["infobase", "summary", "list"] + opt + [addr],
+            [addr, "infobase", "summary", "list"] + opt,
+            ["infobase"] + opt + ["summary", "list", addr],
+            ["infobase", "summary"] + opt + [addr],
+            ["infobase"] + opt + ["summary", addr],
+        ]
+        for args in forms:
+            _code, text = run_rac(rac, args, env, host_map, ip)
+            if not _bases_from(text) and ip:
+                fresh = _unresolved(text, host)
+                if fresh:
+                    for name in fresh:
+                        host_map[name] = ip
+                    _code, text = run_rac(rac, args, env, host_map, ip)
+            got = _bases_from(text)
+            if got:
+                for item in got:
+                    if item["name"].lower() not in known:
+                        known.add(item["name"].lower())
+                        bases.append(item)
+                break
+            if _auth_failed(text):
+                raise RuntimeError(_cluster_error(text, host))
+            if text.strip() and not _rac_help(text):
+                last_err = text
+        if bases:
             break
-    if not bases and ip:
-        added = False
-        for name in _unresolved(text, host):
-            if host_map.get(name) != ip:
-                host_map[name] = ip
-                added = True
-        if added:
-            _code, text = run_rac(rac, summary_args, env, host_map, ip)
-            bases = _bases_from(text)
     if not bases:
-        names = _unresolved(text, host)
-        if names or _dns_text(text):
-            shown = names[0] if names else (next(iter(host_map), "") or "сервера")
-            raise RuntimeError(
-                "Сервер 1С представляется именем %s, а такой записи в DNS нет. Адрес %s подставлен, но список баз не получен."
-                % (shown, host)
-            )
-        if _auth_failed(text) or _option_rejected(text):
-            raise RuntimeError(_cluster_error(text, host))
+        if last_err or _dns_text(last):
+            names = _unresolved(last_err or last, host)
+            if names or _dns_text(last_err or last):
+                shown = names[0] if names else (next(iter(host_map), "") or "сервера")
+                raise RuntimeError(
+                    "Сервер 1С представляется именем %s, а такой записи в DNS нет. Адрес %s подставлен, но список баз не получен."
+                    % (shown, host)
+                )
+            raise RuntimeError(_cluster_error(last_err, host))
         raise RuntimeError("Сервер ответил, но информационных баз в кластере нет.")
     bases.sort(key=lambda item: item["name"].lower())
     return bases
