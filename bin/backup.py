@@ -736,9 +736,9 @@ def list_server_bases(task, binary):
         if port and port not in ports:
             ports.append(port)
     auth = []
-    user = task.get("cluster_user") or ""
+    user = (task.get("cluster_user") or "").strip()
     if user:
-        auth = ["--cluster-user", user, "--cluster-pwd", task.get("cluster_pass") or ""]
+        auth = ["--cluster-user=%s" % user, "--cluster-pwd=%s" % (task.get("cluster_pass") or "")]
     env = env_for(binary, task.get("id") or "list")
     if ip:
         open_ports = [port for port in ports if _port_open(ip, port)]
@@ -753,14 +753,14 @@ def list_server_bases(task, binary):
     used = ports[0]
     last = ""
     for port in ports:
-        _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env, host_map, ip)
+        _code, text = run_rac(rac, ["cluster", "list"] + auth + ["%s:%s" % (host, port)], env, host_map, ip)
         last = text
         clusters = [block for block in parse_rac(text) if block.get("cluster")]
         fresh = _unresolved(text, host)
         if not clusters and fresh and ip:
             for name in fresh:
                 host_map[name] = ip
-            _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env, host_map, ip)
+            _code, text = run_rac(rac, ["cluster", "list"] + auth + ["%s:%s" % (host, port)], env, host_map, ip)
             last = text
             clusters = [block for block in parse_rac(text) if block.get("cluster")]
         if clusters:
@@ -772,7 +772,7 @@ def list_server_bases(task, binary):
         raise RuntimeError(_cluster_error(last, host))
     _note_cluster_hosts(clusters, host, ip, host_map)
     cluster = clusters[0]["cluster"]
-    _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env, host_map, ip)
+    _code, text = run_rac(rac, ["infobase", "summary", "--cluster=%s" % cluster] + auth + ["%s:%s" % (host, used)], env, host_map, ip)
     bases = _bases_from(text)
     if not bases and ip:
         added = False
@@ -781,7 +781,7 @@ def list_server_bases(task, binary):
                 host_map[name] = ip
                 added = True
         if added:
-            _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env, host_map, ip)
+            _code, text = run_rac(rac, ["infobase", "summary", "--cluster=%s" % cluster] + auth + ["%s:%s" % (host, used)], env, host_map, ip)
             bases = _bases_from(text)
     if not bases:
         names = _unresolved(text, host)
