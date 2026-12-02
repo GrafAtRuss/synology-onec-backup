@@ -258,26 +258,26 @@ def designer_cmd(task, binary, extra):
 
 def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
     started = time.time()
-    code, text = _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, None)
-    if code == 0 or time.time() - started > 120:
-        return code, text
     host = _server_from_cmd(cmd)
     ip = _ipv4_of(host)
+    code, text = _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, None, ip)
+    if code == 0 or time.time() - started > 120:
+        return code, text
     names = _unresolved(text, host)
     if not ip or not names:
         return code, text
     log("Имя %s без записи в DNS, платформа идёт на адрес %s" % (names[0], ip))
-    return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names})
+    return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names}, ip)
 
 
-def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map):
+def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, fallback=""):
     try:
         os.remove(out_path)
     except OSError:
         pass
     err_path = out_path + ".err"
     err_handle = open(err_path, "wb")
-    argv, env = _launch(cmd, env_for(binary, task_id), host_map)
+    argv, env = _launch(cmd, env_for(binary, task_id), host_map, fallback)
     hosts = _hosts_arg(argv)
     try:
         proc = subprocess.Popen(
@@ -587,21 +587,29 @@ def _write_hosts(host_map):
     return path
 
 
-def _launch(cmd, env, host_map):
+def _launch(cmd, env, host_map=None, fallback="", fallback_any=False):
     clean = {}
     for name, ip in (host_map or {}).items():
         if _safe_name(name) and _is_ipv4(ip):
             clean[name] = ip
-    if not clean:
+    fallback = fallback if _is_ipv4(fallback) else ""
+    if not clean and not fallback:
         return list(cmd), env
     so = _hosts_so()
-    if so:
+    if so and (clean or fallback):
         env = dict(env)
-        env["ONEC_HOST_MAP"] = ",".join("%s=%s" % item for item in clean.items())
+        if clean:
+            env["ONEC_HOST_MAP"] = ",".join("%s=%s" % item for item in clean.items())
+        if fallback:
+            env["ONEC_HOST_FALLBACK"] = fallback
+            if fallback_any:
+                env["ONEC_HOST_FALLBACK_ANY"] = "1"
         prev = env.get("LD_PRELOAD") or ""
         env["LD_PRELOAD"] = so if not prev else so + " " + prev
         return list(cmd), env
-    return [sys.executable, "-c", _NS_HOSTS, _write_hosts(clean)] + list(cmd), env
+    if clean:
+        return [sys.executable, "-c", _NS_HOSTS, _write_hosts(clean)] + list(cmd), env
+    return list(cmd), env
 
 
 def _server_from_cmd(cmd):
@@ -619,8 +627,8 @@ def _hosts_arg(argv):
     return ""
 
 
-def run_rac(rac, args, env, host_map=None):
-    argv, run_env = _launch([rac] + list(args), env, host_map)
+def run_rac(rac, args, env, host_map=None, fallback=""):
+    argv, run_env = _launch([rac] + list(args), env, host_map, fallback, True)
     hosts = _hosts_arg(argv)
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, env=run_env)
@@ -656,19 +664,48 @@ def _bases_from(text):
     return bases
 
 
+def _rac_tail(text):
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    line = lines[-1]
+    if len(line) > 220:
+        line = line[:220] + "…"
+    return line
+
+
 def _cluster_error(text, host):
     low = (text or "").lower()
     names = _unresolved(text, host)
+    tail = _rac_tail(text)
     if names:
-        return (
+        msg = (
             "Сервер 1С представляется именем %s, а такой записи в DNS нет. "
             "Проверьте адрес %s и порт агента кластера (обычно 1540)."
         ) % (names[0], host)
-    if "refused" in low or "недоступ" in low or not text:
-        return "Сервер 1С не отвечает. Проверьте адрес и порт агента кластера (обычно 1540)."
-    if "authentication" in low or "парол" in low or "администратор" in low:
-        return "Администратор кластера не принят. Укажите его логин и пароль или оставьте поля пустыми, если администратор не задан."
-    return "Не удалось получить список баз. Проверьте адрес сервера."
+    elif "refused" in low or "недоступ" in low or "отверг" in low or not text:
+        msg = "Сервер 1С не отвечает. Проверьте адрес и порт агента кластера (обычно 1540)."
+    elif "authentication" in low or "парол" in low or "администратор" in low:
+        msg = "Администратор кластера не принят. Укажите его логин и пароль или оставьте поля пустыми, если администратор не задан."
+    else:
+        msg = "Не удалось получить список баз. Проверьте адрес сервера."
+    if tail and tail not in msg:
+        msg = "%s %s" % (msg, tail)
+    return msg
+
+
+def _port_open(ip, port):
+    if not _is_ipv4(ip):
+        return True
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(4)
+    try:
+        sock.connect((ip, int(port)))
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        sock.close()
 
 
 def _note_cluster_hosts(clusters, host, ip, host_map):
@@ -703,19 +740,27 @@ def list_server_bases(task, binary):
     if user:
         auth = ["--cluster-user", user, "--cluster-pwd", task.get("cluster_pass") or ""]
     env = env_for(binary, task.get("id") or "list")
+    if ip:
+        open_ports = [port for port in ports if _port_open(ip, port)]
+        if not open_ports:
+            raise RuntimeError(
+                "Нет связи с %s. Проверьте адрес и порт агента кластера (обычно 1540): с NAS порт не открывается."
+                % host
+            )
+        ports = open_ports
     host_map = {}
     clusters = []
-    used = agent
+    used = ports[0]
     last = ""
     for port in ports:
-        _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env, host_map)
+        _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env, host_map, ip)
         last = text
         clusters = [block for block in parse_rac(text) if block.get("cluster")]
         fresh = _unresolved(text, host)
         if not clusters and fresh and ip:
             for name in fresh:
                 host_map[name] = ip
-            _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env, host_map)
+            _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env, host_map, ip)
             last = text
             clusters = [block for block in parse_rac(text) if block.get("cluster")]
         if clusters:
@@ -727,7 +772,7 @@ def list_server_bases(task, binary):
         raise RuntimeError(_cluster_error(last, host))
     _note_cluster_hosts(clusters, host, ip, host_map)
     cluster = clusters[0]["cluster"]
-    _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env, host_map)
+    _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env, host_map, ip)
     bases = _bases_from(text)
     if not bases and ip:
         added = False
@@ -736,7 +781,7 @@ def list_server_bases(task, binary):
                 host_map[name] = ip
                 added = True
         if added:
-            _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env, host_map)
+            _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env, host_map, ip)
             bases = _bases_from(text)
     if not bases:
         names = _unresolved(text, host)
