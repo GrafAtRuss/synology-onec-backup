@@ -205,6 +205,20 @@ def update_task_result(task_id, status, message=""):
             lock.close()
 
 
+def _syslib_dir():
+    machine = os.uname().machine.lower()
+    if machine in ("x86_64", "amd64"):
+        arch = "x86_64"
+    elif machine in ("aarch64", "arm64"):
+        arch = "aarch64"
+    else:
+        return ""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "syslibs", arch)
+    if os.path.isfile(os.path.join(path, "libgtk-3.so.0")) and os.path.isfile(os.path.join(path, "Xvfb")):
+        return path
+    return ""
+
+
 def env_for(binary, task_id=""):
     env = os.environ.copy()
     home = VAR
@@ -224,7 +238,29 @@ def env_for(binary, task_id=""):
     env["TEMP"] = tmp
     env["LANG"] = env.get("LANG") or "C.UTF-8"
     folder = os.path.dirname(binary)
-    env["LD_LIBRARY_PATH"] = folder + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    parts = []
+    extra = _syslib_dir()
+    if extra:
+        parts.append(extra)
+        fonts = os.path.join(tmp, "fonts.conf")
+        try:
+            with open(fonts, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "<?xml version=\"1.0\"?>\n<fontconfig>\n"
+                    "<dir>/usr/share/fonts</dir>\n<dir>/usr/local/share/fonts</dir>\n"
+                    "<cachedir>%s</cachedir>\n</fontconfig>\n" % tmp
+                )
+            env["FONTCONFIG_FILE"] = fonts
+        except OSError:
+            shipped = os.path.join(extra, "fonts.conf")
+            if os.path.isfile(shipped):
+                env["FONTCONFIG_FILE"] = shipped
+        env["GDK_BACKEND"] = "x11"
+        env["NO_AT_BRIDGE"] = "1"
+    parts.append(folder)
+    if env.get("LD_LIBRARY_PATH"):
+        parts.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = ":".join(parts)
     return env
 
 
@@ -270,6 +306,33 @@ def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
     return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names}, ip)
 
 
+def _start_xvfb(env):
+    if env.get("DISPLAY"):
+        return env, None
+    folder = _syslib_dir()
+    xvfb = os.path.join(folder, "Xvfb") if folder else ""
+    if not xvfb or not os.access(xvfb, os.X_OK):
+        return env, None
+    number = 80 + (os.getpid() % 50)
+    display = ":%d" % number
+    log_path = os.path.join(env.get("TMPDIR") or "/tmp", "xvfb-%s.log" % number)
+    try:
+        log_handle = open(log_path, "wb")
+    except OSError:
+        log_handle = subprocess.DEVNULL
+    proc = subprocess.Popen(
+        [xvfb, display, "-screen", "0", "800x600x24", "-nolisten", "tcp", "-ac"],
+        env=env, stdout=log_handle, stderr=subprocess.STDOUT)
+    time.sleep(0.4)
+    if proc.poll() is not None:
+        if log_handle not in (None, subprocess.DEVNULL):
+            log_handle.close()
+        return env, None
+    env = dict(env)
+    env["DISPLAY"] = display
+    return env, (proc, log_handle)
+
+
 def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, fallback=""):
     try:
         os.remove(out_path)
@@ -278,6 +341,7 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
     err_path = out_path + ".err"
     err_handle = open(err_path, "wb")
     argv, env = _launch(cmd, env_for(binary, task_id), host_map, fallback)
+    env, screen = _start_xvfb(env)
     hosts = _hosts_arg(argv)
     try:
         proc = subprocess.Popen(
@@ -298,6 +362,12 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
             time.sleep(2)
     finally:
         err_handle.close()
+        if screen:
+            proc, log_handle = screen
+            if proc.poll() is None:
+                proc.terminate()
+            if log_handle not in (None, subprocess.DEVNULL):
+                log_handle.close()
         if hosts:
             try:
                 os.remove(hosts)
@@ -323,9 +393,11 @@ def human_1c(text, code):
     raw = (text or "").strip()
     low = raw.lower()
     lib = re.search(r"(lib[\w.+-]+\.so(?:\.[\d]+)*)", raw)
+    if "cannot open display" in low or "не удалось открыть дисплей" in low:
+        return "Платформа 1С не открыла экран на NAS. Повторите запуск."
     if "loading shared libraries" in low or "cannot open shared object" in low or "error while loading" in low:
         name = lib.group(1) if lib else "системной библиотеки"
-        return "Платформа 1С не запустилась: на NAS нет %s. Нужен полный дистрибутив Linux (setup-full) той же архитектуры, что и этот NAS." % name
+        return "Платформа 1С не запустилась: на NAS нет библиотеки %s." % name
     if "занят" in low or "уже открыт" in low or "exclusive" in low or ("конфигуратор" in low and "запущен" in low):
         return "База уже открыта другим заданием или конфигуратором. Дождитесь его окончания."
     if "идентификац" in low or "неверное имя или пароль" in low or "authentication failed" in low or "user name or password" in low:
