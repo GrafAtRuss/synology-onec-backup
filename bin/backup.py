@@ -257,6 +257,9 @@ def env_for(binary, task_id=""):
                 env["FONTCONFIG_FILE"] = shipped
         env["GDK_BACKEND"] = "x11"
         env["NO_AT_BRIDGE"] = "1"
+        stub = os.path.join(extra, "ldconfig")
+        if os.path.isfile(stub):
+            env["ONEC_LDCONFIG"] = stub
         shim = os.path.join(extra, "libsyno-glibc.so")
         if os.path.isfile(shim):
             prev = env.get("LD_PRELOAD") or ""
@@ -455,6 +458,8 @@ def human_1c(text, code):
     lib = re.search(r"(lib[\w.+-]+\.so(?:\.[\d]+)*)", raw)
     if "cannot open display" in low or "не удалось открыть дисплей" in low or "unable to initialize gtk" in low or "is display set properly" in low or "virtual core keyboard" in low:
         return "Платформа 1С не открыла экран на NAS. Повторите запуск."
+    if "/sbin/ldconfig" in low or "ldconfig:" in low:
+        return "Платформа 1С не обновила список библиотек на NAS. Повторите запуск."
     if "loading shared libraries" in low or "cannot open shared object" in low or "error while loading" in low:
         name = lib.group(1) if lib else "системной библиотеки"
         return "Платформа 1С не запустилась: на NAS нет библиотеки %s." % name

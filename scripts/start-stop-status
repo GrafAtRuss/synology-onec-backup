@@ -33,6 +33,10 @@ case "$1" in
     mkdir -p "$HOME" /var/packages/OneCBackup/var/logs /tmp/.X11-unix
     chown root:root /tmp/.X11-unix 2>/dev/null || true
     chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+    stub=/var/packages/OneCBackup/target/bin/syslibs/x86_64/ldconfig
+    if [ -x "$stub" ] && [ ! -e /sbin/ldconfig ]; then
+      ln -sf "$stub" /sbin/ldconfig 2>/dev/null || true
+    fi
     chown -R OneCBackup:OneCBackup /var/packages/OneCBackup/var 2>/dev/null || true
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
       exit 0

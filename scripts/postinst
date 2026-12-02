@@ -4,6 +4,10 @@ chown root:root /tmp/.X11-unix 2>/dev/null || true
 chmod 1777 /tmp/.X11-unix 2>/dev/null || true
 chown -R OneCBackup:OneCBackup /var/packages/OneCBackup/var 2>/dev/null || true
 chmod 755 /var/packages/OneCBackup/target/bin/*.sh /var/packages/OneCBackup/target/bin/*.py /var/packages/OneCBackup/target/ui/api.cgi 2>/dev/null || true
+stub=/var/packages/OneCBackup/target/bin/syslibs/x86_64/ldconfig
+if [ -x "$stub" ] && [ ! -e /sbin/ldconfig ]; then
+  ln -sf "$stub" /sbin/ldconfig 2>/dev/null || true
+fi
 PY=""
 for c in /usr/bin/python3 /usr/local/bin/python3 /var/packages/Python3/target/bin/python3 /var/packages/Python3.11/target/bin/python3 /var/packages/Python3.10/target/bin/python3 /var/packages/python311/target/bin/python3 /var/packages/python310/target/bin/python3 /var/packages/python3/target/bin/python3; do
   if [ -x "$c" ]; then PY="$c"; break; fi
