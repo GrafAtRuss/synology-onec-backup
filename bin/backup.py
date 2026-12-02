@@ -378,7 +378,7 @@ def _param_text(value, always_quote=False):
 
 def _write_designer_file(lines):
     path = os.path.join(_param_dir(), "designer-%s-%s.par" % (os.getpid(), binascii.hexlify(os.urandom(8)).decode()))
-    with open(path, "w", encoding="utf-8-sig", newline="\n") as handle:
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
     try:
         os.chmod(path, 0o600)
@@ -425,11 +425,6 @@ def designer_cmd(task, binary, extra):
         target = "/S" + _param_text(server_ref(task))
     user = (task.get("user") or "").strip()
     password = task.get("pass") or ""
-    secret = []
-    if user:
-        secret.append("/N" + _param_text(user, True))
-    if password != "":
-        secret.append("/P" + _param_text(password, True))
     cmd = [
         binary,
         "DESIGNER",
@@ -439,11 +434,13 @@ def designer_cmd(task, binary, extra):
         "/WA-",
         target,
     ]
+    if user:
+        cmd.append("/N" + user)
     for item in extra:
         text = str(item)
         cmd.append(_param_text(text) if any(ch in text for ch in ' \t') else text)
-    if secret:
-        cmd.append("@" + _write_designer_file(secret))
+    if password != "":
+        cmd.append("/@" + _write_designer_file(["/P" + password]))
     return cmd
 
 
