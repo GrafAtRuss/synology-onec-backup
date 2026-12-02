@@ -547,7 +547,19 @@ def die(code, msg):
     sys.stderr.write("%s: %s\n" % (msg, os.strerror(err) if err else "ошибка"))
     os._exit(code)
 
-dest, script, inst = sys.argv[1], sys.argv[2], sys.argv[3]
+def under(path, root):
+    path = os.path.abspath(path)
+    root = os.path.abspath(root)
+    return path == root or path.startswith(root + os.sep)
+
+def bind(src, dst):
+    os.makedirs(src, exist_ok=True)
+    if not os.path.isdir(dst):
+        return
+    if libc.mount(src.encode(), dst.encode(), None, MS_BIND, None) != 0:
+        sys.stderr.write("mount %s: %s\n" % (dst, os.strerror(ctypes.get_errno())))
+
+dest, script, inst, so = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 uid, gid = os.geteuid(), os.getegid()
 if libc.unshare(CLONE_NEWUSER) != 0:
     die(40, "unshare-user")
@@ -568,20 +580,29 @@ libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes
 libc.mount.restype = ctypes.c_int
 if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
     die(44, "mount-private")
-opt = os.path.join(dest, "rootopt").encode()
-etc = os.path.join(dest, "etc-copy").encode()
-if libc.mount(opt, b"/opt", None, MS_BIND, None) != 0:
+opt = os.path.join(dest, "rootopt")
+os.makedirs(opt, exist_ok=True)
+if libc.mount(opt.encode(), b"/opt", None, MS_BIND, None) != 0:
     die(44, "mount-opt")
-if libc.mount(etc, b"/etc", None, MS_BIND, None) != 0:
-    die(44, "mount-etc")
+keeps = (script, inst, dest)
+if not any(under(item, "/tmp") for item in keeps):
+    bind(os.path.join(dest, "faketmp"), "/tmp")
+if not any(under(item, "/usr/local") for item in keeps):
+    bind(os.path.join(dest, "fakeusr"), "/usr/local")
 os.environ["HOME"] = dest
 os.environ["TMPDIR"] = os.path.join(dest, "work")
+os.environ["TEMP"] = os.environ["TMPDIR"]
+os.environ["TMP"] = os.environ["TMPDIR"]
+if so:
+    os.environ["ONEC_FAKE_ROOT"] = dest
+    os.environ["ONEC_KEEP"] = inst
+    os.environ["LD_PRELOAD"] = so
 os.chdir(os.path.join(dest, "work"))
 try:
     os.execv("/bin/sh", ["/bin/sh", script, dest, inst])
 except OSError as exc:
     sys.stderr.write("exec: %s\n" % exc)
-    os._exit(44)
+    os._exit(45)
 """
 
 
@@ -599,11 +620,10 @@ run() {
   "$INST" "$@" >>"$DEST/logs/installer.log" 2>&1
   echo "exit:$?" >>"$DEST/logs/installer.log"
 }
-run --mode unattended --unattendedmodeui none --prefix /opt/1cv8 \\
-  --enable-components client_full,server,server_admin,ru \\
-  --disable-components desktop_icons,liberica_jre,integrity_monitoring
-if ! find "$DEST/rootopt" "$DEST/work" /opt/1cv8 -type f -name 1cv8 2>/dev/null | grep -q .; then
-  run --mode unattended --unattendedmodeui none --prefix /opt/1cv8
+run --mode unattended --unattendedmodeui none \
+  --enable-components client_full,server,server_admin,ru
+if ! find "$DEST" -type f -name 1cv8 2>/dev/null | grep -q .; then
+  run --mode unattended --unattendedmodeui none --enable-components client_full,server_admin,ru
 fi
 exit 0
 """)
@@ -620,6 +640,21 @@ def _note(dest, text):
                 handle.write("\n")
     except OSError:
         pass
+
+
+def _isolate_env(dest, keep=""):
+    env = os.environ.copy()
+    env["HOME"] = dest
+    env["TMPDIR"] = os.path.join(dest, "work")
+    env["TEMP"] = env["TMPDIR"]
+    env["TMP"] = env["TMPDIR"]
+    so = _fakeroot_so()
+    if so:
+        env["ONEC_FAKE_ROOT"] = dest
+        env["LD_PRELOAD"] = so
+        if keep:
+            env["ONEC_KEEP"] = keep
+    return env
 
 
 def _run_logged(cmd, dest, env, progress):
@@ -639,15 +674,29 @@ def _run_logged(cmd, dest, env, progress):
 
 def _launch_namespace(dest, script, inst, progress):
     py = sys.executable or "python3"
-    return _run_logged([py, "-c", _NS_HELPER, dest, script, inst], dest, os.environ.copy(), progress)
+    env = os.environ.copy()
+    env.pop("LD_PRELOAD", None)
+    env.pop("ONEC_FAKE_ROOT", None)
+    env.pop("ONEC_KEEP", None)
+    env["HOME"] = dest
+    env["TMPDIR"] = os.path.join(dest, "work")
+    so = _fakeroot_so() or ""
+    return _run_logged([py, "-c", _NS_HELPER, dest, script, inst, so], dest, env, progress)
 
 
 def _launch_unshare_bin(dest, script, inst, progress):
     unshare = _unshare_bin()
     if not unshare:
         return 40
+    so = _fakeroot_so() or ""
     shell = (
-        "mount --bind \"$DEST/rootopt\" /opt && mount --bind \"$DEST/etc-copy\" /etc && "
+        "mount --bind \"$DEST/rootopt\" /opt || exit 44; "
+        "hide=1; "
+        "for item in \"$SCRIPT\" \"$INST\" \"$DEST\"; do "
+        "case \"$item\" in /tmp|/tmp/*) hide=0 ;; esac; "
+        "done; "
+        "if [ \"$hide\" = 1 ]; then mkdir -p \"$DEST/faketmp\" && mount --bind \"$DEST/faketmp\" /tmp; fi; "
+        "if [ -n \"$SO\" ]; then export ONEC_FAKE_ROOT=\"$DEST\" ONEC_KEEP=\"$INST\" LD_PRELOAD=\"$SO\"; fi; "
         "exec /bin/sh \"$SCRIPT\" \"$DEST\" \"$INST\""
     )
     cmd = [
@@ -655,9 +704,15 @@ def _launch_unshare_bin(dest, script, inst, progress):
         "/bin/sh", "-c", shell, "sh",
     ]
     env = os.environ.copy()
+    env.pop("LD_PRELOAD", None)
+    env.pop("ONEC_FAKE_ROOT", None)
+    env.pop("ONEC_KEEP", None)
+    env["HOME"] = dest
+    env["TMPDIR"] = os.path.join(dest, "work")
     env["DEST"] = dest
     env["SCRIPT"] = script
     env["INST"] = inst
+    env["SO"] = so
     return _run_logged(cmd, dest, env, progress)
 
 
@@ -665,31 +720,20 @@ def _launch_preload(dest, script, inst, progress):
     so = _fakeroot_so()
     if not so:
         return 45
-    env = os.environ.copy()
-    env["ONEC_FAKE_ROOT"] = dest
-    env["LD_PRELOAD"] = so
-    env["HOME"] = dest
-    env["TMPDIR"] = os.path.join(dest, "work")
+    env = _isolate_env(dest, inst)
     return _run_logged(["/bin/sh", script, dest, inst], dest, env, progress)
 
 
 def _launch_prefix(dest, inst, progress):
-    prefix = os.path.join(dest, "rootopt", "1cv8")
-    os.makedirs(prefix, exist_ok=True)
-    env = os.environ.copy()
-    env["HOME"] = dest
-    env["TMPDIR"] = os.path.join(dest, "work")
+    os.makedirs(os.path.join(dest, "rootopt"), exist_ok=True)
+    env = _isolate_env(dest, inst)
     log = os.path.join(dest, "logs", "installer.log")
     cmd = [
         "/bin/sh", "-c",
-        "\"$1\" --mode unattended --unattendedmodeui none --prefix \"$2\" "
+        "\"$1\" --mode unattended --unattendedmodeui none "
         "--enable-components client_full,server,server_admin,ru "
-        "--disable-components desktop_icons,liberica_jre,integrity_monitoring "
-        ">>\"$3\" 2>&1; echo exit:$? >>\"$3\"; "
-        "if ! find \"$2\" -type f -name 1cv8 2>/dev/null | grep -q .; then "
-        "\"$1\" --mode unattended --unattendedmodeui none --prefix \"$2\" >>\"$3\" 2>&1; "
-        "echo exit:$? >>\"$3\"; fi",
-        "sh", inst, prefix, log,
+        ">>\"$2\" 2>&1; echo exit:$? >>\"$2\"",
+        "sh", inst, log,
     ]
     return _run_logged(cmd, dest, env, progress)
 
@@ -727,13 +771,12 @@ def _extract_installbuilder(path, dest, progress=None):
     _note(dest, "namespace-python:%s\n" % code)
     if code != 0:
         code = _launch_unshare_bin(dest, script, inst, progress)
-    if _find_binary(dest):
-        return
-    if code != 0:
-        _note(dest, "namespace-unavailable\n")
-        _launch_preload(dest, script, inst, progress)
-        if not _find_binary(dest) and os.geteuid() != 0:
-            _launch_prefix(dest, inst, progress)
+        if _find_binary(dest):
+            return
+    _note(dest, "try-preload\n")
+    _launch_preload(dest, script, inst, progress)
+    if not _find_binary(dest) and os.geteuid() != 0:
+        _launch_prefix(dest, inst, progress)
 
 
 

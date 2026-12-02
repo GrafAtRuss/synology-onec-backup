@@ -18,6 +18,7 @@
 #undef open64
 
 static char fake_root[3840];
+static char keep_buf[8192];
 
 static int sys_open(const char *path, int flags, mode_t mode) {
     return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
@@ -49,26 +50,68 @@ static void parents(char *path) {
     }
 }
 
+static int claimed(const char *path) {
+    if (!path || path[0] != '/')
+        return 0;
+    return under(path, "/opt") || under(path, "/tmp") || under(path, "/var")
+        || under(path, "/etc") || under(path, "/usr/local") || under(path, "/usr/share");
+}
+
+static int inside_fake(const char *path) {
+    size_t n;
+    if (!fake_root[0] || !path)
+        return 0;
+    n = strlen(fake_root);
+    while (n > 1 && fake_root[n - 1] == '/')
+        n--;
+    return strncmp(path, fake_root, n) == 0 && (path[n] == '/' || path[n] == '\0');
+}
+
+static int kept(const char *path) {
+    const char *p = keep_buf;
+    size_t n;
+    if (!path || !keep_buf[0])
+        return 0;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        n = colon ? (size_t)(colon - p) : strlen(p);
+        if (n > 0 && strlen(path) == n && strncmp(path, p, n) == 0)
+            return 1;
+        if (!colon)
+            break;
+        p = colon + 1;
+    }
+    return 0;
+}
+
+/* Каталоги /opt и /tmp никогда не показываем с диска NAS: иначе mkdir -p
+   заходит в настоящий каталог. Уже существующий обычный файл (сам установщик)
+   читается с диска. Запись всегда идёт в каталог пакета. */
 static const char *map_path(const char *path, char *buf, size_t n, int create) {
     struct stat st;
-    if (!path || !fake_root[0] || path[0] != '/')
-        return path;
-    if (!under(path, "/opt") && !under(path, "/etc"))
+    if (!path || !fake_root[0] || !claimed(path) || inside_fake(path) || kept(path))
         return path;
     if ((size_t)snprintf(buf, n, "%s%s", fake_root, path) >= n)
         return path;
-    if (!create && under(path, "/etc") && sys_stat(buf, &st, 0) != 0)
-        return path;
-    if (create)
+    if (create) {
         parents(buf);
+        return buf;
+    }
+    if (sys_stat(buf, &st, 0) == 0)
+        return buf;
+    if (sys_stat(path, &st, 0) == 0 && S_ISREG(st.st_mode))
+        return path;
     return buf;
 }
 
 static void init(void) __attribute__((constructor));
 static void init(void) {
     const char *env = getenv("ONEC_FAKE_ROOT");
+    const char *keep = getenv("ONEC_KEEP");
     if (env && strlen(env) + 8 < sizeof(fake_root))
         snprintf(fake_root, sizeof(fake_root), "%s", env);
+    if (keep && strlen(keep) + 1 < sizeof(keep_buf))
+        snprintf(keep_buf, sizeof(keep_buf), "%s", keep);
 }
 
 uid_t getuid(void) { return 0; }
@@ -134,6 +177,74 @@ int openat(int dirfd, const char *path, int flags, ...) {
 
 int creat(const char *path, mode_t mode) {
     return open(path, O_CREAT | O_WRONLY | O_TRUNC, mode);
+}
+
+static int mode_flags(const char *mode) {
+    int read = 0, write = 0, append = 0, plus = 0, excl = 0, cloexec = 0, flags;
+    const char *s;
+    if (!mode)
+        return -1;
+    for (s = mode; *s; ++s) {
+        if (*s == 'r')
+            read = 1;
+        else if (*s == 'w')
+            write = 1;
+        else if (*s == 'a') {
+            append = 1;
+            write = 1;
+        } else if (*s == '+')
+            plus = 1;
+        else if (*s == 'x')
+            excl = 1;
+        else if (*s == 'e')
+            cloexec = 1;
+    }
+    if (!read && !write)
+        return -1;
+    flags = plus ? O_RDWR : (read && !write ? O_RDONLY : O_WRONLY);
+    if (write)
+        flags |= O_CREAT;
+    if (write && !append)
+        flags |= O_TRUNC;
+    if (append)
+        flags |= O_APPEND;
+    if (excl)
+        flags |= O_EXCL;
+    if (cloexec)
+        flags |= O_CLOEXEC;
+    return flags;
+}
+
+static void clean_mode(const char *mode, char *out) {
+    int i = 0;
+    for (; mode && *mode && i < 6; ++mode) {
+        if (*mode == 'r' || *mode == 'w' || *mode == 'a' || *mode == '+' || *mode == 'b')
+            out[i++] = *mode;
+    }
+    out[i] = '\0';
+}
+
+FILE *fopen(const char *path, const char *mode) {
+    char buf[4096], text[8];
+    int flags = mode_flags(mode);
+    int fd;
+    FILE *fp;
+    if (flags < 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    fd = sys_open(map_path(path, buf, sizeof(buf), writing(flags)), flags, 0666);
+    if (fd < 0)
+        return NULL;
+    clean_mode(mode, text);
+    fp = fdopen(fd, text[0] ? text : mode);
+    if (!fp)
+        close(fd);
+    return fp;
+}
+
+FILE *fopen64(const char *path, const char *mode) {
+    return fopen(path, mode);
 }
 
 int mkdir(const char *path, mode_t mode) {
@@ -210,17 +321,30 @@ int chmod(const char *path, mode_t mode) {
 }
 
 int chown(const char *path, uid_t uid, gid_t gid) {
-    char buf[4096];
+    (void)path;
     (void)uid;
     (void)gid;
-    if (map_path(path, buf, sizeof(buf), 0) != path)
-        return 0;
-    errno = EPERM;
-    return -1;
+    return 0;
 }
 
 int lchown(const char *path, uid_t uid, gid_t gid) {
     return chown(path, uid, gid);
+}
+
+int fchownat(int dirfd, const char *path, uid_t uid, gid_t gid, int flag) {
+    (void)dirfd;
+    (void)path;
+    (void)uid;
+    (void)gid;
+    (void)flag;
+    return 0;
+}
+
+int fchown(int fd, uid_t uid, gid_t gid) {
+    (void)fd;
+    (void)uid;
+    (void)gid;
+    return 0;
 }
 
 int unlink(const char *path) {
