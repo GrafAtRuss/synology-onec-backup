@@ -417,15 +417,24 @@ def _cmd_items(cmd):
     return items
 
 
-def designer_cmd(task, binary, extra):
+def _ib_password(task):
+    password = task.get("pass") or ""
+    if password == "":
+        password = task.get("cluster_pass") or ""
+    return password
+
+
+def _quote_1c(value):
+    return '"' + str(value).replace('"', '""') + '"'
+
+
+def _designer_base(task, binary):
     kind = task.get("ib_kind") or "server"
     if kind == "file":
         target = "/F" + _param_text(task.get("file_path") or "")
     else:
         target = "/S" + _param_text(server_ref(task))
-    user = (task.get("user") or "").strip()
-    password = task.get("pass") or ""
-    cmd = [
+    return [
         binary,
         "DESIGNER",
         "/DisableStartupDialogs",
@@ -434,14 +443,99 @@ def designer_cmd(task, binary, extra):
         "/WA-",
         target,
     ]
-    if user:
-        cmd.append("/N" + user)
+
+
+def _designer_tail(extra):
+    args = []
     for item in extra:
         text = str(item)
-        cmd.append(_param_text(text) if any(ch in text for ch in ' \t') else text)
+        args.append(_param_text(text) if any(ch in text for ch in " \t") else text)
+    return args
+
+
+def iter_designer_cmds(task, binary, extra):
+    user = (task.get("user") or "").strip()
+    password = _ib_password(task)
+    base = _designer_base(task, binary)
+    tail = _designer_tail(extra)
+    quoted = _quote_1c(password) if password != "" else ""
+    # Password stays out of the command line: # there is a comment.
+    cmd = list(base)
+    if user:
+        cmd.append("/N" + user)
+    cmd.extend(tail)
+    if quoted:
+        cmd.append("@" + _write_designer_file(["/P" + quoted]))
+    yield cmd
+    # Same password, but the documented /@ file and the name only inside it.
+    lines = []
+    if user:
+        lines.append("/N" + user)
+    if quoted:
+        lines.append("/P" + quoted)
+    cmd = list(base)
+    cmd.extend(tail)
+    if lines:
+        cmd.append("/@" + _write_designer_file(lines))
+    yield cmd
+    # Quoted password on the command line, after the dump keys.
+    cmd = list(base)
+    if user:
+        cmd.append("/N" + user)
+    cmd.extend(tail)
+    if quoted:
+        cmd.append("/P" + quoted)
+    yield cmd
+    # Unquoted password in the file, in case quotes became part of the password.
+    cmd = list(base)
+    if user:
+        cmd.append("/N" + user)
+    cmd.extend(tail)
     if password != "":
-        cmd.append("/@" + _write_designer_file(["/P" + password]))
-    return cmd
+        cmd.append("@" + _write_designer_file(["/P" + password]))
+    yield cmd
+
+
+def _login_rejected(text):
+    low = (text or "").lower()
+    return (
+        "not authenticated" in low
+        or "не аутентифицирован" in low
+        or "идентификац" in low
+        or "неверное имя" in low
+        or "user name or password" in low
+        or "authentication failed" in low
+        or "не подошли" in low
+    )
+
+
+def _dump_output(extra):
+    for index, item in enumerate(extra):
+        if str(item) in ("/DumpDBCfg", "/DumpIB") and index + 1 < len(extra):
+            return extra[index + 1]
+    return ""
+
+
+def open_designer(task, binary, extra, out_path, timeout, on_tick=None, task_id=""):
+    last_code, last_text = 1, ""
+    dump = _dump_output(extra)
+    for index, cmd in enumerate(iter_designer_cmds(task, binary, extra)):
+        if index:
+            for path in (out_path, dump):
+                if path and os.path.isfile(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+        code, text = run_designer(cmd, binary, out_path, timeout, on_tick, task_id)
+        last_code, last_text = code, text
+        if code == 0 or not _login_rejected(text):
+            return code, text
+    return last_code, last_text
+
+
+def designer_cmd(task, binary, extra):
+    return next(iter_designer_cmds(task, binary, extra))
 
 
 def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
@@ -1230,8 +1324,7 @@ def backup_task(task):
     def tick(_text):
         set_status(running=True, task_id=task.get("id"), percent=45, phase="dump", message="Выгрузка базы «%s» вместе с данными" % name)
 
-    cmd = designer_cmd(task, binary, ["/DumpIB", dest, "/Out", out_path])
-    code, text = run_designer(cmd, binary, out_path, 14400, tick, task.get("id"))
+    code, text = open_designer(task, binary, ["/DumpIB", dest, "/Out", out_path], out_path, 14400, tick, task.get("id"))
     if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
         if os.path.isfile(dest) and os.path.getsize(dest) < 64:
             os.remove(dest)
@@ -1256,8 +1349,7 @@ def restore_job(job):
     def tick(_text):
         set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Восстановление базы «%s»" % name)
 
-    cmd = designer_cmd(job, binary, ["/RestoreIB", src, "/Out", out_path])
-    code, text = run_designer(cmd, binary, out_path, 14400, tick, task_id)
+    code, text = open_designer(job, binary, ["/RestoreIB", src, "/Out", out_path], out_path, 14400, tick, task_id)
     if code != 0:
         raise RuntimeError(human_1c(text, code))
     log("База восстановлена вместе с данными")
@@ -1409,8 +1501,7 @@ def main():
                 task = json.load(handle)
             binary = require_platform(task)
             out_path = os.path.join(VAR, "test-connection.out")
-            cmd = designer_cmd(task, binary, ["/DumpDBCfg", cfg, "/Out", out_path])
-            code, text = run_designer(cmd, binary, out_path, 480, None, task.get("id") or "test")
+            code, text = open_designer(task, binary, ["/DumpDBCfg", cfg, "/Out", out_path], out_path, 480, None, task.get("id") or "test")
             ready = os.path.isfile(cfg) and os.path.getsize(cfg) > 32
             if code != 0 or not ready:
                 raise RuntimeError(human_1c(text, code))
