@@ -257,6 +257,10 @@ def env_for(binary, task_id=""):
                 env["FONTCONFIG_FILE"] = shipped
         env["GDK_BACKEND"] = "x11"
         env["NO_AT_BRIDGE"] = "1"
+        shim = os.path.join(extra, "libsyno-glibc.so")
+        if os.path.isfile(shim):
+            prev = env.get("LD_PRELOAD") or ""
+            env["LD_PRELOAD"] = shim if not prev else shim + " " + prev
     parts.append(folder)
     if env.get("LD_LIBRARY_PATH"):
         parts.append(env["LD_LIBRARY_PATH"])
