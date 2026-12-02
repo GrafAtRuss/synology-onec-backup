@@ -665,13 +665,29 @@ def _bases_from(text):
 
 
 def _rac_tail(text):
-    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    clean = re.sub(r"(--(?:cluster|agent|infobase)-pwd=)\S*", r"\1***", text or "")
+    lines = [line.strip() for line in clean.splitlines() if line.strip()]
     if not lines:
         return ""
     line = lines[-1]
     if len(line) > 220:
         line = line[:220] + "…"
     return line
+
+
+def _option_rejected(text):
+    low = (text or "").lower()
+    return "parsing option" in low or "разбора параметра" in low
+
+
+def _auth_failed(text):
+    low = (text or "").lower()
+    return (
+        "not authenticated" in low
+        or "не аутентифицирован" in low
+        or "authentication failed" in low
+        or "ошибка аутентификации" in low
+    )
 
 
 def _cluster_error(text, host):
@@ -685,8 +701,10 @@ def _cluster_error(text, host):
         ) % (names[0], host)
     elif "refused" in low or "недоступ" in low or "отверг" in low or not text:
         msg = "Сервер 1С не отвечает. Проверьте адрес и порт агента кластера (обычно 1540)."
-    elif "authentication" in low or "парол" in low or "администратор" in low:
+    elif _auth_failed(text):
         msg = "Администратор кластера не принят. Укажите его логин и пароль или оставьте поля пустыми, если администратор не задан."
+    elif _option_rejected(text):
+        msg = "Утилита rac не приняла параметр администратора кластера."
     else:
         msg = "Не удалось получить список баз. Проверьте адрес сервера."
     if tail and tail not in msg:
@@ -739,6 +757,9 @@ def list_server_bases(task, binary):
     user = (task.get("cluster_user") or "").strip()
     if user:
         auth = ["--cluster-user=%s" % user, "--cluster-pwd=%s" % (task.get("cluster_pass") or "")]
+        agent_auth = ["--agent-user=%s" % user, "--agent-pwd=%s" % (task.get("cluster_pass") or "")]
+    else:
+        agent_auth = []
     env = env_for(binary, task.get("id") or "list")
     if ip:
         open_ports = [port for port in ports if _port_open(ip, port)]
@@ -753,14 +774,19 @@ def list_server_bases(task, binary):
     used = ports[0]
     last = ""
     for port in ports:
-        _code, text = run_rac(rac, ["cluster", "list"] + auth + ["%s:%s" % (host, port)], env, host_map, ip)
+        addr = "%s:%s" % (host, port)
+        _code, text = run_rac(rac, ["cluster", "list", addr], env, host_map, ip)
+        if not [block for block in parse_rac(text) if block.get("cluster")] and agent_auth and _auth_failed(text):
+            _code, text = run_rac(rac, ["cluster", "list"] + agent_auth + [addr], env, host_map, ip)
         last = text
         clusters = [block for block in parse_rac(text) if block.get("cluster")]
         fresh = _unresolved(text, host)
         if not clusters and fresh and ip:
             for name in fresh:
                 host_map[name] = ip
-            _code, text = run_rac(rac, ["cluster", "list"] + auth + ["%s:%s" % (host, port)], env, host_map, ip)
+            _code, text = run_rac(rac, ["cluster", "list", addr], env, host_map, ip)
+            if not [block for block in parse_rac(text) if block.get("cluster")] and agent_auth and _auth_failed(text):
+                _code, text = run_rac(rac, ["cluster", "list"] + agent_auth + [addr], env, host_map, ip)
             last = text
             clusters = [block for block in parse_rac(text) if block.get("cluster")]
         if clusters:
@@ -772,8 +798,21 @@ def list_server_bases(task, binary):
         raise RuntimeError(_cluster_error(last, host))
     _note_cluster_hosts(clusters, host, ip, host_map)
     cluster = clusters[0]["cluster"]
-    _code, text = run_rac(rac, ["infobase", "summary", "--cluster=%s" % cluster] + auth + ["%s:%s" % (host, used)], env, host_map, ip)
-    bases = _bases_from(text)
+    addr = "%s:%s" % (host, used)
+    forms = [
+        ["infobase", "summary", "--cluster=%s" % cluster] + auth + [addr],
+        ["infobase", "--cluster=%s" % cluster] + auth + ["summary", addr],
+        ["infobase", "summary", "list", "--cluster=%s" % cluster] + auth + [addr],
+    ]
+    text = ""
+    bases = []
+    summary_args = forms[0]
+    for args in forms:
+        summary_args = args
+        _code, text = run_rac(rac, args, env, host_map, ip)
+        bases = _bases_from(text)
+        if bases or not _option_rejected(text):
+            break
     if not bases and ip:
         added = False
         for name in _unresolved(text, host):
@@ -781,7 +820,7 @@ def list_server_bases(task, binary):
                 host_map[name] = ip
                 added = True
         if added:
-            _code, text = run_rac(rac, ["infobase", "summary", "--cluster=%s" % cluster] + auth + ["%s:%s" % (host, used)], env, host_map, ip)
+            _code, text = run_rac(rac, summary_args, env, host_map, ip)
             bases = _bases_from(text)
     if not bases:
         names = _unresolved(text, host)
@@ -791,6 +830,8 @@ def list_server_bases(task, binary):
                 "Сервер 1С представляется именем %s, а такой записи в DNS нет. Адрес %s подставлен, но список баз не получен."
                 % (shown, host)
             )
+        if _auth_failed(text) or _option_rejected(text):
+            raise RuntimeError(_cluster_error(text, host))
         raise RuntimeError("Сервер ответил, но информационных баз в кластере нет.")
     bases.sort(key=lambda item: item["name"].lower())
     return bases
