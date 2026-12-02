@@ -5,6 +5,7 @@ import glob
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -256,15 +257,31 @@ def designer_cmd(task, binary, extra):
 
 
 def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
+    started = time.time()
+    code, text = _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, None)
+    if code == 0 or time.time() - started > 120:
+        return code, text
+    host = _server_from_cmd(cmd)
+    ip = _ipv4_of(host)
+    names = _unresolved(text, host)
+    if not ip or not names:
+        return code, text
+    log("Имя %s без записи в DNS, платформа идёт на адрес %s" % (names[0], ip))
+    return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names})
+
+
+def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map):
     try:
         os.remove(out_path)
     except OSError:
         pass
     err_path = out_path + ".err"
     err_handle = open(err_path, "wb")
+    argv, env = _launch(cmd, env_for(binary, task_id), host_map)
+    hosts = _hosts_arg(argv)
     try:
         proc = subprocess.Popen(
-            cmd, cwd=os.path.dirname(binary), env=env_for(binary, task_id),
+            argv, cwd=os.path.dirname(binary), env=env,
             stdout=subprocess.DEVNULL, stderr=err_handle)
         started = time.time()
         while True:
@@ -281,6 +298,11 @@ def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
             time.sleep(2)
     finally:
         err_handle.close()
+        if hosts:
+            try:
+                os.remove(hosts)
+            except OSError:
+                pass
 
 
 def combined_text(out_path, err_path):
@@ -312,6 +334,11 @@ def human_1c(text, code):
         return "База с таким именем на сервере не найдена."
     if "сервер недоступ" in low or "connection refused" in low or "could not connect" in low or "не удалось соединиться" in low:
         return "Сервер 1С не отвечает. Проверьте адрес и порт информационной базы (обычно 1541)."
+    if "name or service not known" in low or "unknown host" in low or "no address associated" in low or "хост неизвест" in low or "не удалось разрешить" in low:
+        names = _unresolved(raw, "")
+        if names:
+            return "Сервер 1С представляется именем %s, а такой записи в DNS нет." % names[0]
+        return "Не удалось разрешить имя сервера 1С. Укажите его IP-адрес."
     if code == 124:
         return "База не ответила за отведённое время."
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
@@ -412,14 +439,248 @@ def parse_rac(text):
     return blocks
 
 
-def run_rac(rac, args, env):
+_HOST_RE = re.compile(
+    r"(?:tcp://|(?:сервер(?:а|у|ом|е)?|хост(?:а|у|ом|е)?|host)\s+['\"]?)"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*)",
+    re.IGNORECASE,
+)
+_NS_HOSTS = r"""
+import ctypes, os, sys
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWNS = 0x00020000
+MS_BIND = 4096
+MS_REC = 16384
+MS_PRIVATE = 1 << 18
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
+libc.mount.restype = ctypes.c_int
+hosts = sys.argv[1]
+cmd = sys.argv[2:]
+uid, gid = os.geteuid(), os.getegid()
+if libc.unshare(CLONE_NEWUSER) != 0:
+    os._exit(40)
+try:
+    open("/proc/self/setgroups", "w").write("deny")
+    open("/proc/self/uid_map", "w").write("0 %d 1\n" % uid)
+    open("/proc/self/gid_map", "w").write("0 %d 1\n" % gid)
+except OSError:
+    os._exit(41)
+if libc.unshare(CLONE_NEWNS) != 0:
+    os._exit(43)
+if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
+    os._exit(44)
+if libc.mount(hosts.encode(), b"/etc/hosts", None, MS_BIND, None) != 0:
+    os._exit(45)
+os.execvpe(cmd[0], cmd, os.environ)
+"""
+
+
+def _is_ipv4(text):
+    parts = (text or "").split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit():
+            return False
+        number = int(part)
+        if number > 255 or str(number) != part:
+            return False
+    return True
+
+
+def _safe_name(name):
+    return bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*", name or ""))
+
+
+def _ipv4_of(host):
+    host = (host or "").strip()
+    if _is_ipv4(host):
+        return host
+    if not host:
+        return ""
     try:
-        proc = subprocess.run([rac] + args, capture_output=True, text=True, timeout=45, env=env)
+        infos = socket.getaddrinfo(host, None, socket.AF_INET)
+    except OSError:
+        return ""
+    if not infos:
+        return ""
+    return infos[0][4][0]
+
+
+def _resolves(name):
+    if not name or _is_ipv4(name):
+        return True
+    try:
+        socket.getaddrinfo(name, None)
+    except OSError:
+        return False
+    return True
+
+
+def _names_in(text):
+    found = []
+    for match in _HOST_RE.finditer(text or ""):
+        name = match.group(1).strip(".")
+        if not _safe_name(name) or _is_ipv4(name) or name.lower() in ("tcp", "localhost", "host", "server"):
+            continue
+        if name not in found:
+            found.append(name)
+    for block in parse_rac(text):
+        name = (block.get("host") or "").strip().strip('"')
+        if _safe_name(name) and not _is_ipv4(name) and name not in found and name.lower() not in ("localhost", "host"):
+            found.append(name)
+    return found
+
+
+def _unresolved(text, skip=""):
+    out = []
+    skip = (skip or "").strip().lower()
+    for name in _names_in(text):
+        if skip and name.lower() == skip:
+            continue
+        if _resolves(name):
+            continue
+        out.append(name)
+    return out
+
+
+def _dns_text(text):
+    low = (text or "").lower()
+    return (
+        "name or service not known" in low
+        or "no address associated" in low
+        or "temporary failure in name resolution" in low
+        or "unknown host" in low
+        or "хост неизвест" in low
+        or "не удалось разрешить" in low
+        or "name resolution" in low
+    )
+
+
+def _hosts_so():
+    machine = os.uname().machine.lower()
+    if machine not in ("x86_64", "amd64"):
+        return ""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hosts-x86_64.so")
+    if os.path.isfile(path) and os.path.getsize(path) > 1000:
+        return path
+    return ""
+
+
+def _write_hosts(host_map):
+    try:
+        base = open("/etc/hosts", encoding="utf-8", errors="replace").read()
+    except OSError:
+        base = "127.0.0.1 localhost\n"
+    lines = [base.rstrip(), ""]
+    for name, ip in host_map.items():
+        if _safe_name(name) and _is_ipv4(ip):
+            lines.append("%s %s" % (ip, name))
+    folder = os.path.join(VAR, "tmp")
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        folder = "/tmp"
+    path = os.path.join(folder, "hosts-%s-%s" % (os.getpid(), int(time.time() * 1000)))
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return path
+
+
+def _launch(cmd, env, host_map):
+    clean = {}
+    for name, ip in (host_map or {}).items():
+        if _safe_name(name) and _is_ipv4(ip):
+            clean[name] = ip
+    if not clean:
+        return list(cmd), env
+    so = _hosts_so()
+    if so:
+        env = dict(env)
+        env["ONEC_HOST_MAP"] = ",".join("%s=%s" % item for item in clean.items())
+        prev = env.get("LD_PRELOAD") or ""
+        env["LD_PRELOAD"] = so if not prev else so + " " + prev
+        return list(cmd), env
+    return [sys.executable, "-c", _NS_HOSTS, _write_hosts(clean)] + list(cmd), env
+
+
+def _server_from_cmd(cmd):
+    if "/S" not in cmd:
+        return ""
+    index = cmd.index("/S")
+    if index + 1 >= len(cmd):
+        return ""
+    return str(cmd[index + 1]).split("\\")[0].split(":")[0]
+
+
+def _hosts_arg(argv):
+    if len(argv) > 3 and argv[1] == "-c" and os.path.basename(argv[3]).startswith("hosts-"):
+        return argv[3]
+    return ""
+
+
+def run_rac(rac, args, env, host_map=None):
+    argv, run_env = _launch([rac] + list(args), env, host_map)
+    hosts = _hosts_arg(argv)
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, env=run_env)
     except subprocess.TimeoutExpired:
         return 124, "Сервер 1С не ответил."
     except OSError as exc:
         return 1, str(exc)
+    finally:
+        if hosts:
+            try:
+                os.remove(hosts)
+            except OSError:
+                pass
+    if proc.returncode in (40, 41, 43, 44, 45) and not ((proc.stdout or "") + (proc.stderr or "")).strip():
+        try:
+            proc = subprocess.run([rac] + list(args), capture_output=True, text=True, timeout=30, env=env)
+        except subprocess.TimeoutExpired:
+            return 124, "Сервер 1С не ответил."
+        except OSError as exc:
+            return 1, str(exc)
     return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+
+
+def _bases_from(text):
+    bases = []
+    for block in parse_rac(text):
+        if "infobase" not in block:
+            continue
+        name = block.get("name") or ""
+        if not name:
+            continue
+        bases.append({"name": name, "descr": block.get("descr") or "", "path": ""})
+    return bases
+
+
+def _cluster_error(text, host):
+    low = (text or "").lower()
+    names = _unresolved(text, host)
+    if names:
+        return (
+            "Сервер 1С представляется именем %s, а такой записи в DNS нет. "
+            "Проверьте адрес %s и порт агента кластера (обычно 1540)."
+        ) % (names[0], host)
+    if "refused" in low or "недоступ" in low or not text:
+        return "Сервер 1С не отвечает. Проверьте адрес и порт агента кластера (обычно 1540)."
+    if "authentication" in low or "парол" in low or "администратор" in low:
+        return "Администратор кластера не принят. Укажите его логин и пароль или оставьте поля пустыми, если администратор не задан."
+    return "Не удалось получить список баз. Проверьте адрес сервера."
+
+
+def _note_cluster_hosts(clusters, host, ip, host_map):
+    if not ip:
+        return
+    for block in clusters:
+        name = (block.get("host") or "").strip().strip('"')
+        if not _safe_name(name) or _is_ipv4(name):
+            continue
+        if name.lower() == (host or "").lower() or _resolves(name):
+            continue
+        host_map[name] = ip
 
 
 def list_server_bases(task, binary):
@@ -431,6 +692,7 @@ def list_server_bases(task, binary):
         host = str(task.get("server")).split("\\")[0].split(":")[0]
     if not host:
         raise RuntimeError("Укажите адрес сервера 1С.")
+    ip = _ipv4_of(host)
     agent = str(task.get("cluster_port") or "1540").strip() or "1540"
     ports = []
     for port in (agent, "1540", "1545"):
@@ -441,34 +703,49 @@ def list_server_bases(task, binary):
     if user:
         auth = ["--cluster-user", user, "--cluster-pwd", task.get("cluster_pass") or ""]
     env = env_for(binary, task.get("id") or "list")
+    host_map = {}
     clusters = []
     used = agent
     last = ""
     for port in ports:
-        _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env)
+        _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env, host_map)
         last = text
         clusters = [block for block in parse_rac(text) if block.get("cluster")]
+        fresh = _unresolved(text, host)
+        if not clusters and fresh and ip:
+            for name in fresh:
+                host_map[name] = ip
+            _code, text = run_rac(rac, ["cluster", "list", "%s:%s" % (host, port)] + auth, env, host_map)
+            last = text
+            clusters = [block for block in parse_rac(text) if block.get("cluster")]
         if clusters:
             used = port
             break
+        if fresh:
+            break
     if not clusters:
-        low = (last or "").lower()
-        if "refused" in low or "недоступ" in low or not last:
-            raise RuntimeError("Сервер 1С не отвечает. Проверьте адрес и порт агента кластера (обычно 1540).")
-        if "authentication" in low or "парол" in low or "администратор" in low:
-            raise RuntimeError("Администратор кластера не принят. Укажите его логин и пароль или оставьте поля пустыми, если администратор не задан.")
-        raise RuntimeError("Не удалось получить список баз. Проверьте адрес сервера.")
+        raise RuntimeError(_cluster_error(last, host))
+    _note_cluster_hosts(clusters, host, ip, host_map)
     cluster = clusters[0]["cluster"]
-    _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env)
-    bases = []
-    for block in parse_rac(text):
-        if "infobase" not in block:
-            continue
-        name = block.get("name") or ""
-        if not name:
-            continue
-        bases.append({"name": name, "descr": block.get("descr") or "", "path": ""})
+    _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env, host_map)
+    bases = _bases_from(text)
+    if not bases and ip:
+        added = False
+        for name in _unresolved(text, host):
+            if host_map.get(name) != ip:
+                host_map[name] = ip
+                added = True
+        if added:
+            _code, text = run_rac(rac, ["infobase", "summary", "--cluster", cluster, "%s:%s" % (host, used)] + auth, env, host_map)
+            bases = _bases_from(text)
     if not bases:
+        names = _unresolved(text, host)
+        if names or _dns_text(text):
+            shown = names[0] if names else (next(iter(host_map), "") or "сервера")
+            raise RuntimeError(
+                "Сервер 1С представляется именем %s, а такой записи в DNS нет. Адрес %s подставлен, но список баз не получен."
+                % (shown, host)
+            )
         raise RuntimeError("Сервер ответил, но информационных баз в кластере нет.")
     bases.sort(key=lambda item: item["name"].lower())
     return bases
