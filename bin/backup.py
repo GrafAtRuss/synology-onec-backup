@@ -221,6 +221,45 @@ def _syslib_dir():
     return ""
 
 
+_UTF8_LOCALE = None
+
+
+def _utf8_locale():
+    global _UTF8_LOCALE
+    if _UTF8_LOCALE is not None:
+        return _UTF8_LOCALE
+    import locale as locale_mod
+    found = ""
+    try:
+        current = locale_mod.setlocale(locale_mod.LC_ALL)
+    except locale_mod.Error:
+        current = None
+    for name in ("C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8", "ru_RU.UTF-8", "ru_RU.utf8"):
+        try:
+            locale_mod.setlocale(locale_mod.LC_ALL, name)
+        except locale_mod.Error:
+            continue
+        found = name
+        break
+    if current:
+        try:
+            locale_mod.setlocale(locale_mod.LC_ALL, current)
+        except locale_mod.Error:
+            pass
+    _UTF8_LOCALE = found
+    return found
+
+
+def _drop_locale_noise(text):
+    kept = []
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if "cannot change locale" in low or "setlocale:" in low:
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def env_for(binary, task_id=""):
     env = os.environ.copy()
     home = VAR
@@ -238,8 +277,14 @@ def env_for(binary, task_id=""):
     env["TMPDIR"] = tmp
     env["TMP"] = tmp
     env["TEMP"] = tmp
-    env["LANG"] = env.get("LANG") or "C.UTF-8"
-    env["LC_ALL"] = env.get("LC_ALL") or env["LANG"]
+    name = _utf8_locale()
+    if name:
+        env["LANG"] = name
+        env["LC_ALL"] = name
+    else:
+        env.pop("LANG", None)
+        env.pop("LC_ALL", None)
+        env.pop("LANGUAGE", None)
     folder = os.path.dirname(binary)
     parts = []
     extra = _syslib_dir()
@@ -540,7 +585,7 @@ def tail_text(path, limit=4000):
 
 
 def human_1c(text, code):
-    raw = (text or "").strip()
+    raw = _drop_locale_noise(text)
     low = raw.lower()
     lib = re.search(r"(lib[\w.+-]+\.so(?:\.[\d]+)*)", raw)
     if "cannot open display" in low or "не удалось открыть дисплей" in low or "unable to initialize gtk" in low or "is display set properly" in low or "virtual core keyboard" in low:
