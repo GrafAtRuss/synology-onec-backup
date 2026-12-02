@@ -756,12 +756,17 @@ def _launch(cmd, env, host_map=None, fallback="", fallback_any=False):
 
 
 def _server_from_cmd(cmd):
-    if "/S" not in cmd:
-        return ""
-    index = cmd.index("/S")
-    if index + 1 >= len(cmd):
-        return ""
-    return str(cmd[index + 1]).split("\\")[0].split(":")[0]
+    pending = False
+    for item in cmd:
+        text = str(item).strip()
+        if pending:
+            return text.strip('"').split("\\")[0].split(":")[0]
+        if text == "/S":
+            pending = True
+            continue
+        if text.startswith("/S"):
+            return text[2:].strip().strip('"').split("\\")[0].split(":")[0]
+    return ""
 
 
 def _hosts_arg(argv):
