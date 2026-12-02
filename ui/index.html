@@ -168,7 +168,7 @@ input[type="radio"], input[type="checkbox"] { width:16px; height:16px; max-width
           </div>
           <div class="tree-body" id="nasList"></div>
         </div>
-        <div class="hint">Выбрано: <b id="nasChosen">не выбрано</b></div>
+        <div class="hint">Нажмите папку, чтобы открыть её. «Выбрать» берёт открытую папку. Выбрано: <b id="nasChosen">не выбрано</b></div>
         <div style="display:flex;gap:8px;margin-top:8px">
           <input id="newFolder" placeholder="Имя новой папки">
           <button class="btn sec" type="button" onclick="createFolder()">Создать папку</button>
@@ -631,20 +631,63 @@ async function proveBase(){
 }
 async function loadTree(listId, pathId, path, mode){
   const box = document.getElementById(listId);
-  box.innerHTML = '<div class="hint" style="padding:10px">Загрузка…</div>';
+  box.textContent = "";
+  const wait = document.createElement("div");
+  wait.className = "hint";
+  wait.style.padding = "10px";
+  wait.textContent = "Загрузка…";
+  box.appendChild(wait);
+  function row(label, go){
+    const el = document.createElement("div");
+    el.className = "frow";
+    const name = document.createElement("span");
+    name.style.flex = "1";
+    name.textContent = label;
+    const mark = document.createElement("span");
+    mark.className = "open";
+    mark.textContent = go === null ? "" : "›";
+    el.appendChild(name);
+    el.appendChild(mark);
+    el.onclick = function(){ loadTree(listId, pathId, go, mode); };
+    return el;
+  }
   try {
     const d = await api("/api/browse?path="+encodeURIComponent(path||"/"));
     document.getElementById(pathId).textContent = (!d.path || d.path==="/") ? "Общие папки" : d.path;
     window["_tree_"+mode] = d.path || "/";
-    let html = "";
-    if (d.path && d.path!=="/") html += '<div class="frow" onclick="loadTree(\''+listId+'\',\''+pathId+'\','+JSON.stringify(d.parent||"/")+',\''+mode+'\')"><span>←</span><span>Назад</span></div>';
-    (d.items||[]).forEach(it => {
-      html += '<div class="frow" onclick="chooseTree(\''+mode+'\','+JSON.stringify(it.path)+')"><span>'+esc(it.name)+'</span><span class="open" onclick="event.stopPropagation();loadTree(\''+listId+'\',\''+pathId+'\','+JSON.stringify(it.path)+',\''+mode+'\')">›</span></div>';
-    });
-    if (d.error) html += '<div class="err" style="padding:8px">'+esc(d.error)+'</div><div style="padding:0 8px 8px"><button class="btn" type="button" onclick="grantShare(\''+mode+'\')">Выдать доступ</button></div>';
-    box.innerHTML = html || '<div class="hint" style="padding:10px">Папок нет.</div>';
+    box.textContent = "";
+    if (d.path && d.path!=="/") box.appendChild(row("← Назад", d.parent || "/"));
+    (d.items||[]).forEach(function(it){ box.appendChild(row(it.name, it.path)); });
+    if (d.error) {
+      const err = document.createElement("div");
+      err.className = "err";
+      err.style.padding = "8px";
+      err.textContent = d.error;
+      box.appendChild(err);
+      const bar = document.createElement("div");
+      bar.style.padding = "0 8px 8px";
+      const btn = document.createElement("button");
+      btn.className = "btn";
+      btn.type = "button";
+      btn.textContent = "Выдать доступ";
+      btn.onclick = function(ev){ ev.stopPropagation(); grantShare(mode); };
+      bar.appendChild(btn);
+      box.appendChild(bar);
+    }
+    if (!box.children.length) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.style.padding = "10px";
+      empty.textContent = "Папок нет.";
+      box.appendChild(empty);
+    }
   } catch(e) {
-    box.innerHTML = '<div class="err" style="padding:8px">'+esc(e.message)+'</div>';
+    box.textContent = "";
+    const err = document.createElement("div");
+    err.className = "err";
+    err.style.padding = "8px";
+    err.textContent = e.message;
+    box.appendChild(err);
   }
 }
 function chooseTree(mode, path){
