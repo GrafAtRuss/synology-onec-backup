@@ -1276,7 +1276,7 @@ def prove_server_user(task, binary):
     name = (task.get("ib_name") or "").strip()
     if not name:
         raise RuntimeError("Выберите базу из списка.")
-    rows = list_server_bases(task)
+    rows = list_server_bases(task, binary)
     match = None
     for item in rows:
         if item["name"].lower() == name.lower():
