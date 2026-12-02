@@ -5,6 +5,7 @@
 setup-full-….run (InstallBuilder), а не готовая папка с 1cv8.
 Старые поставки — набор .deb/.rpm в tar.gz. Пакет раскрывает все эти виды сам.
 """
+import ctypes
 import json
 import os
 import re
@@ -511,6 +512,14 @@ def _unshare_bin():
     return ""
 
 
+def _fakeroot_so():
+    name = "fakeroot-%s.so" % nas_arch()
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    if os.path.isfile(path):
+        return path
+    return ""
+
+
 def _watch_growth(folder, progress, stop):
     while not stop.wait(1.2):
         total = 0
@@ -524,17 +533,168 @@ def _watch_growth(folder, progress, stop):
         _tick(progress, pct, "Распаковка платформы")
 
 
-def _extract_installbuilder(path, dest, progress=None):
-    found = elf_arch(path) or _arch_from_name(path)
-    _reject_arch(found)
+_NS_HELPER = r"""
+import ctypes, os, sys
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWNS = 0x00020000
+MS_BIND = 4096
+MS_REC = 16384
+MS_PRIVATE = 1 << 18
+
+def die(code, msg):
+    err = ctypes.get_errno()
+    sys.stderr.write("%s: %s\n" % (msg, os.strerror(err) if err else "ошибка"))
+    os._exit(code)
+
+dest, script, inst = sys.argv[1], sys.argv[2], sys.argv[3]
+uid, gid = os.geteuid(), os.getegid()
+if libc.unshare(CLONE_NEWUSER) != 0:
+    die(40, "unshare-user")
+try:
+    open("/proc/self/setgroups", "w").write("deny")
+except OSError as exc:
+    sys.stderr.write("setgroups: %s\n" % exc)
+    os._exit(41)
+try:
+    open("/proc/self/uid_map", "w").write("0 %d 1\n" % uid)
+    open("/proc/self/gid_map", "w").write("0 %d 1\n" % gid)
+except OSError as exc:
+    sys.stderr.write("uid_map: %s\n" % exc)
+    os._exit(42)
+if libc.unshare(CLONE_NEWNS) != 0:
+    die(43, "unshare-mount")
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
+libc.mount.restype = ctypes.c_int
+if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
+    die(44, "mount-private")
+opt = os.path.join(dest, "rootopt").encode()
+etc = os.path.join(dest, "etc-copy").encode()
+if libc.mount(opt, b"/opt", None, MS_BIND, None) != 0:
+    die(44, "mount-opt")
+if libc.mount(etc, b"/etc", None, MS_BIND, None) != 0:
+    die(44, "mount-etc")
+os.environ["HOME"] = dest
+os.environ["TMPDIR"] = os.path.join(dest, "work")
+os.chdir(os.path.join(dest, "work"))
+try:
+    os.execv("/bin/sh", ["/bin/sh", script, dest, inst])
+except OSError as exc:
+    sys.stderr.write("exec: %s\n" % exc)
+    os._exit(44)
+"""
+
+
+def _installer_script(dest):
+    script = os.path.join(dest, "run-install.sh")
+    with open(script, "w", encoding="utf-8") as handle:
+        handle.write("""#!/bin/sh
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+DEST="$1"
+INST="$2"
+mkdir -p "$DEST/rootopt" "$DEST/etc-copy" "$DEST/work" "$DEST/logs"
+cd "$DEST/work" || exit 44
+chmod 755 "$INST" 2>/dev/null || true
+run() {
+  "$INST" "$@" >>"$DEST/logs/installer.log" 2>&1
+  echo "exit:$?" >>"$DEST/logs/installer.log"
+}
+run --mode unattended --unattendedmodeui none --prefix /opt/1cv8 \\
+  --enable-components client_full,server,server_admin,ru \\
+  --disable-components desktop_icons,liberica_jre,integrity_monitoring
+if ! find "$DEST/rootopt" "$DEST/work" /opt/1cv8 -type f -name 1cv8 2>/dev/null | grep -q .; then
+  run --mode unattended --unattendedmodeui none --prefix /opt/1cv8
+fi
+exit 0
+""")
+    os.chmod(script, 0o755)
+    return script
+
+
+def _note(dest, text):
+    try:
+        os.makedirs(os.path.join(dest, "logs"), exist_ok=True)
+        with open(os.path.join(dest, "logs", "wrapper.log"), "a", encoding="utf-8") as handle:
+            handle.write(text)
+            if not text.endswith("\n"):
+                handle.write("\n")
+    except OSError:
+        pass
+
+
+def _run_logged(cmd, dest, env, progress):
+    stop = threading.Event()
+    watcher = threading.Thread(target=_watch_growth, args=(dest, progress, stop), daemon=True)
+    watcher.start()
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=3600, env=env,
+            cwd=os.path.join(dest, "work"))
+    finally:
+        stop.set()
+    _note(dest, "cmd:%s\n%s\n%s\ncode:%s" % (
+        " ".join(cmd[:6]), (proc.stdout or "")[-2000:], (proc.stderr or "")[-2000:], proc.returncode))
+    return proc.returncode
+
+
+def _launch_namespace(dest, script, inst, progress):
+    py = sys.executable or "python3"
+    return _run_logged([py, "-c", _NS_HELPER, dest, script, inst], dest, os.environ.copy(), progress)
+
+
+def _launch_unshare_bin(dest, script, inst, progress):
     unshare = _unshare_bin()
     if not unshare:
-        raise RuntimeError(
-            "На этой системе нельзя безопасно раскрыть установщик setup-full. "
-            "Загрузите архив уже установленной платформы: папку, в которой лежат файлы 1cv8 и rac."
-        )
-    _tick(progress, 16, "Распаковка установщика платформы")
-    os.chmod(path, 0o755)
+        return 40
+    shell = (
+        "mount --bind \"$DEST/rootopt\" /opt && mount --bind \"$DEST/etc-copy\" /etc && "
+        "exec /bin/sh \"$SCRIPT\" \"$DEST\" \"$INST\""
+    )
+    cmd = [
+        unshare, "--user", "--map-root-user", "--mount", "--propagation", "private",
+        "/bin/sh", "-c", shell, "sh",
+    ]
+    env = os.environ.copy()
+    env["DEST"] = dest
+    env["SCRIPT"] = script
+    env["INST"] = inst
+    return _run_logged(cmd, dest, env, progress)
+
+
+def _launch_preload(dest, script, inst, progress):
+    so = _fakeroot_so()
+    if not so:
+        return 45
+    env = os.environ.copy()
+    env["ONEC_FAKE_ROOT"] = dest
+    env["LD_PRELOAD"] = so
+    env["HOME"] = dest
+    env["TMPDIR"] = os.path.join(dest, "work")
+    return _run_logged(["/bin/sh", script, dest, inst], dest, env, progress)
+
+
+def _launch_prefix(dest, inst, progress):
+    prefix = os.path.join(dest, "rootopt", "1cv8")
+    os.makedirs(prefix, exist_ok=True)
+    env = os.environ.copy()
+    env["HOME"] = dest
+    env["TMPDIR"] = os.path.join(dest, "work")
+    log = os.path.join(dest, "logs", "installer.log")
+    cmd = [
+        "/bin/sh", "-c",
+        "\"$1\" --mode unattended --unattendedmodeui none --prefix \"$2\" "
+        "--enable-components client_full,server,server_admin,ru "
+        "--disable-components desktop_icons,liberica_jre,integrity_monitoring "
+        ">>\"$3\" 2>&1; echo exit:$? >>\"$3\"; "
+        "if ! find \"$2\" -type f -name 1cv8 2>/dev/null | grep -q .; then "
+        "\"$1\" --mode unattended --unattendedmodeui none --prefix \"$2\" >>\"$3\" 2>&1; "
+        "echo exit:$? >>\"$3\"; fi",
+        "sh", inst, prefix, log,
+    ]
+    return _run_logged(cmd, dest, env, progress)
+
+
+def _prepare_fake_etc(dest):
     rootopt = os.path.join(dest, "rootopt")
     etcopy = os.path.join(dest, "etc-copy")
     work = os.path.join(dest, "work")
@@ -548,50 +708,33 @@ def _extract_installbuilder(path, dest, progress=None):
                 shutil.copy2(src, os.path.join(etcopy, name))
             except OSError:
                 pass
-    script = os.path.join(dest, "run-install.sh")
-    with open(script, "w", encoding="utf-8") as handle:
-        handle.write("""#!/bin/sh
-export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-DEST="$1"
-INST="$2"
-mkdir -p "$DEST/rootopt" "$DEST/etc-copy" "$DEST/work" "$DEST/logs"
-mount --bind "$DEST/rootopt" /opt || exit 42
-mount --bind "$DEST/etc-copy" /etc || exit 43
-cd "$DEST/work" || exit 44
-chmod 755 "$INST" 2>/dev/null || true
-run() {
-  "$INST" "$@" >>"$DEST/logs/installer.log" 2>&1
-  echo "exit:$?" >>"$DEST/logs/installer.log"
-}
-run --mode unattended --unattendedmodeui none --prefix /opt/1cv8 \\
-  --enable-components client_full,server,server_admin,ru \\
-  --disable-components desktop_icons,liberica_jre,integrity_monitoring
-if ! find "$DEST/rootopt" "$DEST/work" -type f -name 1cv8 2>/dev/null | grep -q .; then
-  run --mode unattended --unattendedmodeui none --prefix /opt/1cv8
-fi
-exit 0
-""")
-    os.chmod(script, 0o755)
-    stop = threading.Event()
-    watcher = threading.Thread(target=_watch_growth, args=(dest, progress, stop), daemon=True)
-    watcher.start()
+
+
+def _extract_installbuilder(path, dest, progress=None):
+    found = elf_arch(path) or _arch_from_name(path)
+    _reject_arch(found)
+    _tick(progress, 16, "Распаковка установщика платформы")
     try:
-        proc = subprocess.run(
-            [unshare, "--user", "--map-root-user", "--mount", "--propagation", "private",
-             "/bin/sh", script, dest, os.path.abspath(path)],
-            capture_output=True, text=True, timeout=3600)
-    finally:
-        stop.set()
-    note = os.path.join(logs, "wrapper.log")
-    with open(note, "w", encoding="utf-8") as handle:
-        handle.write((proc.stdout or "")[-4000:])
-        handle.write("\n")
-        handle.write((proc.stderr or "")[-4000:])
-        handle.write("\ncode:%s\n" % proc.returncode)
-    if proc.returncode in (42, 43):
-        raise RuntimeError(
-            "Не удалось изолировать установщик платформы. Загрузите архив папки, в которой уже лежат 1cv8 и rac."
-        )
+        os.chmod(path, 0o755)
+    except OSError:
+        pass
+    _prepare_fake_etc(dest)
+    script = _installer_script(dest)
+    inst = os.path.abspath(path)
+    code = _launch_namespace(dest, script, inst, progress)
+    if _find_binary(dest):
+        return
+    _note(dest, "namespace-python:%s\n" % code)
+    if code != 0:
+        code = _launch_unshare_bin(dest, script, inst, progress)
+    if _find_binary(dest):
+        return
+    if code != 0:
+        _note(dest, "namespace-unavailable\n")
+        _launch_preload(dest, script, inst, progress)
+        if not _find_binary(dest) and os.geteuid() != 0:
+            _launch_prefix(dest, inst, progress)
+
 
 
 def _kind_of(path):
@@ -655,6 +798,8 @@ def _nested_candidates(dest):
             continue
         for name in files:
             lower = name.lower()
+            if "installasroot" in lower or "setup-thin" in lower:
+                continue
             if lower.endswith((".deb", ".rpm", ".run", ".zip", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar")):
                 path = os.path.join(root, name)
                 try:
