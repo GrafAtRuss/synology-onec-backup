@@ -237,6 +237,7 @@ def env_for(binary, task_id=""):
     env["TMP"] = tmp
     env["TEMP"] = tmp
     env["LANG"] = env.get("LANG") or "C.UTF-8"
+    env["LC_ALL"] = env.get("LC_ALL") or env["LANG"]
     folder = os.path.dirname(binary)
     parts = []
     extra = _syslib_dir()
@@ -289,6 +290,7 @@ def designer_cmd(task, binary, extra):
         cmd += ["/F", task.get("file_path") or ""]
     else:
         cmd += ["/S", server_ref(task)]
+    cmd += ["/WA-"]
     user = task.get("user") or ""
     password = task.get("pass") or ""
     if user:
@@ -465,8 +467,8 @@ def human_1c(text, code):
         return "Платформа 1С не запустилась: на NAS нет библиотеки %s." % name
     if "занят" in low or "уже открыт" in low or "exclusive" in low or ("конфигуратор" in low and "запущен" in low):
         return "База уже открыта другим заданием или конфигуратором. Дождитесь его окончания."
-    if "идентификац" in low or "неверное имя или пароль" in low or "authentication failed" in low or "user name or password" in low:
-        return "Пользователь или пароль базы не подошли."
+    if "not authenticated" in low or "не аутентифицирован" in low or "идентификац" in low or "неверное имя или пароль" in low or "authentication failed" in low or "user name or password" in low:
+        return "Пользователь или пароль базы не подошли. Нужен пользователь информационной базы, не администратор кластера."
     if "информационная база не обнаружена" in low or "infobase not found" in low:
         return "База с таким именем на сервере не найдена."
     if "сервер недоступ" in low or "connection refused" in low or "could not connect" in low or "не удалось соединиться" in low:
