@@ -354,12 +354,16 @@ def _start_xvfb(env):
     if os.path.isfile(shim):
         prev = xvfb_env.get("LD_PRELOAD") or ""
         xvfb_env["LD_PRELOAD"] = shim if not prev else shim + " " + prev
-    proc = subprocess.Popen(
-        [xvfb, display, "-screen", "0", "1024x768x24", "-listen", "tcp", "-nolisten", "unix", "-ac", "-nolock"],
-        env=xvfb_env, stdout=log_handle, stderr=subprocess.STDOUT)
+    xkb_base = os.path.join(folder, "xkb")
+    argv = [xvfb, display, "-screen", "0", "1024x768x24", "-listen", "tcp", "-nolisten", "unix", "-ac", "-nolock"]
+    if os.path.isfile(os.path.join(folder, "xkbcomp")) and os.path.isdir(xkb_base):
+        xvfb_env["ONEC_XKB_BIN"] = folder
+        xvfb_env["ONEC_XKB_BASE"] = xkb_base
+        argv[2:2] = ["-xkbdir", xkb_base]
+    proc = subprocess.Popen(argv, env=xvfb_env, stdout=log_handle, stderr=subprocess.STDOUT)
     ready = False
     port = 6000 + number
-    deadline = time.time() + 3
+    deadline = time.time() + 8
     while time.time() < deadline:
         if proc.poll() is not None:
             break
@@ -449,7 +453,7 @@ def human_1c(text, code):
     raw = (text or "").strip()
     low = raw.lower()
     lib = re.search(r"(lib[\w.+-]+\.so(?:\.[\d]+)*)", raw)
-    if "cannot open display" in low or "не удалось открыть дисплей" in low or "unable to initialize gtk" in low or "is display set properly" in low:
+    if "cannot open display" in low or "не удалось открыть дисплей" in low or "unable to initialize gtk" in low or "is display set properly" in low or "virtual core keyboard" in low:
         return "Платформа 1С не открыла экран на NAS. Повторите запуск."
     if "loading shared libraries" in low or "cannot open shared object" in low or "error while loading" in low:
         name = lib.group(1) if lib else "системной библиотеки"
