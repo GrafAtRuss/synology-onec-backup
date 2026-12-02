@@ -82,10 +82,9 @@ input, select, textarea { width:100%; max-width:460px; border:1px solid #cfd4da;
 .day { width:48px; height:28px; border:none; border-right:1px solid #c5cad1; background:#fff; cursor:pointer; }
 .day.on { background:#0576e8; color:#fff; }
 .hb-label { margin:16px 0 6px; font-weight:600; }
+input[type="radio"], input[type="checkbox"] { width:16px; height:16px; max-width:none; flex:0 0 16px; margin:0; padding:0; vertical-align:middle; }
 .hb-check, .hb-radio { display:flex; align-items:center; gap:8px; margin:8px 0; font-weight:400; }
-.hb-indent { margin:0 0 8px 24px; }
-.hb-note { margin:0 0 8px 24px; background:#f7f8fa; border:1px solid #e5e7eb; padding:8px 12px; max-height:120px; overflow:auto; }
-.hb-num { width:72px; display:inline-block; }
+.hb-radio select, .hb-num { width:72px; max-width:72px; flex:0 0 72px; }
 .plat { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:8px 0; border-bottom:1px solid #f0f1f3; }
 .wiz.sheet { width:880px; height:min(78vh,680px); display:flex; flex-direction:column; }
 .wiz.sheet iframe { flex:1; border:0; width:100%; background:#fff; }
