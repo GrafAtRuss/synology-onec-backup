@@ -339,9 +339,9 @@ def _param_dir():
         return "/tmp"
 
 
-def _param_text(value):
+def _param_text(value, always_quote=False):
     text = str(value)
-    if text == "" or any(ch in text for ch in ' "\t'):
+    if always_quote or text == "" or any(ch in text for ch in ' "\t#'):
         return '"' + text.replace('"', '""') + '"'
     return text
 
@@ -388,30 +388,33 @@ def _cmd_items(cmd):
 
 
 def designer_cmd(task, binary, extra):
-    lines = []
     kind = task.get("ib_kind") or "server"
     if kind == "file":
-        lines.append("/F" + _param_text(task.get("file_path") or ""))
+        target = "/F" + _param_text(task.get("file_path") or "")
     else:
-        lines.append("/S" + _param_text(server_ref(task)))
+        target = "/S" + _param_text(server_ref(task))
     user = (task.get("user") or "").strip()
     password = task.get("pass") or ""
+    secret = []
     if user:
-        lines.append("/N" + _param_text(user))
+        secret.append("/N" + _param_text(user, True))
     if password != "":
-        lines.append("/P" + _param_text(password))
-    for item in extra:
-        text = str(item)
-        lines.append(_param_text(text) if any(ch in text for ch in ' \t') else text)
-    return [
+        secret.append("/P" + _param_text(password, True))
+    cmd = [
         binary,
         "DESIGNER",
         "/DisableStartupDialogs",
         "/DisableStartupMessages",
         "/AppAutoCheckVersion-",
         "/WA-",
-        "@" + _write_designer_file(lines),
+        target,
     ]
+    for item in extra:
+        text = str(item)
+        cmd.append(_param_text(text) if any(ch in text for ch in ' \t') else text)
+    if secret:
+        cmd.append("@" + _write_designer_file(secret))
+    return cmd
 
 
 def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
@@ -541,7 +544,7 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
     try:
         proc = subprocess.Popen(
             argv, cwd=os.path.dirname(binary), env=env,
-            stdout=subprocess.DEVNULL, stderr=err_handle, start_new_session=True)
+            stdout=err_handle, stderr=subprocess.STDOUT, start_new_session=True)
         started = time.time()
         while True:
             code = proc.poll()
@@ -613,7 +616,7 @@ def human_1c(text, code):
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     if lines:
         return lines[-1][:400]
-    return "Нет подключения к базе. Проверьте адрес сервера, имя базы, пользователя и пароль."
+    return "Платформа 1С завершилась с кодом %s и не записала причину." % code
 
 
 def prefix_of(task):
