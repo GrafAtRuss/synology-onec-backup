@@ -395,11 +395,6 @@ def designer_cmd(task, binary, extra):
         target = "/S" + _param_text(server_ref(task))
     user = (task.get("user") or "").strip()
     password = task.get("pass") or ""
-    secret = []
-    if user:
-        secret.append("/N" + _param_text(user, True))
-    if password != "":
-        secret.append("/P" + _param_text(password, True))
     cmd = [
         binary,
         "DESIGNER",
@@ -409,11 +404,13 @@ def designer_cmd(task, binary, extra):
         "/WA-",
         target,
     ]
+    if user:
+        cmd += ["/N", user]
     for item in extra:
         text = str(item)
         cmd.append(_param_text(text) if any(ch in text for ch in ' \t') else text)
-    if secret:
-        cmd.append("@" + _write_designer_file(secret))
+    if password != "":
+        cmd.append("/@" + _write_designer_file(["/P" + password]))
     return cmd
 
 
