@@ -30,7 +30,9 @@ find_python() {
 
 case "$1" in
   start)
-    mkdir -p "$HOME" /var/packages/OneCBackup/var/logs
+    mkdir -p "$HOME" /var/packages/OneCBackup/var/logs /tmp/.X11-unix
+    chown root:root /tmp/.X11-unix 2>/dev/null || true
+    chmod 1777 /tmp/.X11-unix 2>/dev/null || true
     chown -R OneCBackup:OneCBackup /var/packages/OneCBackup/var 2>/dev/null || true
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
       exit 0

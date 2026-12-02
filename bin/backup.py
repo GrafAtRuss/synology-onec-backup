@@ -310,6 +310,15 @@ def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
     return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names}, ip)
 
 
+def _xvfb_log_tail(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            data = handle.read().strip()
+    except OSError:
+        return ""
+    return data[-500:]
+
+
 def _start_xvfb(env):
     if env.get("DISPLAY"):
         return env, None
@@ -317,24 +326,64 @@ def _start_xvfb(env):
     xvfb = os.path.join(folder, "Xvfb") if folder else ""
     if not xvfb or not os.access(xvfb, os.X_OK):
         return env, None
-    number = 80 + (os.getpid() % 50)
+    number = None
+    for candidate in range(80, 130):
+        probe = socket.socket()
+        try:
+            probe.bind(("127.0.0.1", 6000 + candidate))
+        except OSError:
+            continue
+        else:
+            number = candidate
+            break
+        finally:
+            probe.close()
+    if number is None:
+        failed = dict(env)
+        failed["ONEC_XVFB_ERROR"] = "нет свободного номера экрана"
+        return failed, None
     display = ":%d" % number
     log_path = os.path.join(env.get("TMPDIR") or "/tmp", "xvfb-%s.log" % number)
     try:
         log_handle = open(log_path, "wb")
     except OSError:
         log_handle = subprocess.DEVNULL
+        log_path = ""
+    xvfb_env = dict(env)
+    shim = os.path.join(folder, "libsyno-bind.so")
+    if os.path.isfile(shim):
+        prev = xvfb_env.get("LD_PRELOAD") or ""
+        xvfb_env["LD_PRELOAD"] = shim if not prev else shim + " " + prev
     proc = subprocess.Popen(
-        [xvfb, display, "-screen", "0", "800x600x24", "-nolisten", "tcp", "-ac"],
-        env=env, stdout=log_handle, stderr=subprocess.STDOUT)
-    time.sleep(0.4)
-    if proc.poll() is not None:
+        [xvfb, display, "-screen", "0", "1024x768x24", "-listen", "tcp", "-nolisten", "unix", "-ac", "-nolock"],
+        env=xvfb_env, stdout=log_handle, stderr=subprocess.STDOUT)
+    ready = False
+    port = 6000 + number
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        check = socket.socket()
+        check.settimeout(0.2)
+        try:
+            check.connect(("127.0.0.1", port))
+            ready = True
+            break
+        except OSError:
+            time.sleep(0.1)
+        finally:
+            check.close()
+    if not ready:
+        if proc.poll() is None:
+            proc.terminate()
         if log_handle not in (None, subprocess.DEVNULL):
             log_handle.close()
-        return env, None
-    env = dict(env)
-    env["DISPLAY"] = display
-    return env, (proc, log_handle)
+        failed = dict(env)
+        failed["ONEC_XVFB_ERROR"] = _xvfb_log_tail(log_path) if log_path else ""
+        return failed, None
+    ready_env = dict(env)
+    ready_env["DISPLAY"] = "127.0.0.1:%d" % number
+    return ready_env, (proc, log_handle)
 
 
 def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, fallback=""):
@@ -346,6 +395,9 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
     err_handle = open(err_path, "wb")
     argv, env = _launch(cmd, env_for(binary, task_id), host_map, fallback)
     env, screen = _start_xvfb(env)
+    if not env.get("DISPLAY"):
+        reason = (env.get("ONEC_XVFB_ERROR") or "").strip()
+        return 1, "Платформа 1С не открыла экран на NAS." + ((" " + reason) if reason else "")
     hosts = _hosts_arg(argv)
     try:
         proc = subprocess.Popen(
@@ -397,7 +449,7 @@ def human_1c(text, code):
     raw = (text or "").strip()
     low = raw.lower()
     lib = re.search(r"(lib[\w.+-]+\.so(?:\.[\d]+)*)", raw)
-    if "cannot open display" in low or "не удалось открыть дисплей" in low:
+    if "cannot open display" in low or "не удалось открыть дисплей" in low or "unable to initialize gtk" in low or "is display set properly" in low:
         return "Платформа 1С не открыла экран на NAS. Повторите запуск."
     if "loading shared libraries" in low or "cannot open shared object" in low or "error while loading" in low:
         name = lib.group(1) if lib else "системной библиотеки"

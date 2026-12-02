@@ -1,5 +1,7 @@
 #!/bin/sh
-mkdir -p /var/packages/OneCBackup/var/logs /var/packages/OneCBackup/var/platforms
+mkdir -p /var/packages/OneCBackup/var/logs /var/packages/OneCBackup/var/platforms /tmp/.X11-unix
+chown root:root /tmp/.X11-unix 2>/dev/null || true
+chmod 1777 /tmp/.X11-unix 2>/dev/null || true
 chown -R OneCBackup:OneCBackup /var/packages/OneCBackup/var 2>/dev/null || true
 chmod 755 /var/packages/OneCBackup/target/bin/*.sh /var/packages/OneCBackup/target/bin/*.py /var/packages/OneCBackup/target/ui/api.cgi 2>/dev/null || true
 PY=""
