@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import datetime
+import binascii
 import fcntl
 import glob
 import json
@@ -283,40 +284,101 @@ def server_ref(task):
     return (task.get("server") or "").strip()
 
 
-def _onec_arg(flag, value):
-    return '%s"%s"' % (flag, str(value).replace('"', '""'))
+def _param_dir():
+    folder = os.path.join(VAR, "tmp")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        return folder
+    except OSError:
+        return "/tmp"
+
+
+def _param_text(value):
+    text = str(value)
+    if text == "" or any(ch in text for ch in ' "\t'):
+        return '"' + text.replace('"', '""') + '"'
+    return text
+
+
+def _write_designer_file(lines):
+    path = os.path.join(_param_dir(), "designer-%s-%s.par" % (os.getpid(), binascii.hexlify(os.urandom(8)).decode()))
+    with open(path, "w", encoding="utf-8-sig", newline="\n") as handle:
+        handle.write("\n".join(lines) + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def _param_paths(argv):
+    paths = []
+    for item in argv or []:
+        text = str(item).strip()
+        path = ""
+        if text.startswith("/@"):
+            path = text[2:]
+        elif text.startswith("@/"):
+            path = text[1:]
+        if path:
+            paths.append(path)
+    return paths
+
+
+def _cmd_items(cmd):
+    items = []
+    for item in cmd:
+        text = str(item).strip()
+        paths = _param_paths([text])
+        if not paths:
+            items.append(text)
+            continue
+        try:
+            with open(paths[0], encoding="utf-8-sig", errors="replace") as handle:
+                items.extend(line.strip() for line in handle if line.strip() and not line.lstrip().startswith("#"))
+        except OSError:
+            items.append(text)
+    return items
 
 
 def designer_cmd(task, binary, extra):
-    cmd = [binary, "DESIGNER", "/DisableStartupDialogs", "/DisableStartupMessages"]
+    lines = ["DESIGNER", "/DisableStartupDialogs", "/DisableStartupMessages", "/WA-"]
     kind = task.get("ib_kind") or "server"
     if kind == "file":
-        cmd += [_onec_arg("/F", task.get("file_path") or "")]
+        lines.append("/F" + _param_text(task.get("file_path") or ""))
     else:
-        cmd += [_onec_arg("/S", server_ref(task))]
-    cmd += ["/WA-"]
-    user = task.get("user") or ""
+        lines.append("/S" + _param_text(server_ref(task)))
+    user = (task.get("user") or "").strip()
     password = task.get("pass") or ""
     if user:
-        cmd += [_onec_arg("/N", user)]
+        lines.append("/N" + _param_text(user))
     if password != "":
-        cmd += [_onec_arg("/P", password)]
-    cmd += extra
-    return cmd
+        lines.append("/P" + _param_text(password))
+    for item in extra:
+        text = str(item)
+        lines.append(_param_text(text) if any(ch in text for ch in ' \t') else text)
+    return [binary, "/@" + _write_designer_file(lines)]
 
 
 def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
     started = time.time()
-    host = _server_from_cmd(cmd)
-    ip = _ipv4_of(host)
-    code, text = _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, None, ip)
-    if code == 0 or time.time() - started > 120:
-        return code, text
-    names = _unresolved(text, host)
-    if not ip or not names:
-        return code, text
-    log("Имя %s без записи в DNS, платформа идёт на адрес %s" % (names[0], ip))
-    return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names}, ip)
+    try:
+        host = _server_from_cmd(cmd)
+        ip = _ipv4_of(host)
+        code, text = _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, None, ip)
+        if code == 0 or time.time() - started > 120:
+            return code, text
+        names = _unresolved(text, host)
+        if not ip or not names:
+            return code, text
+        log("Имя %s без записи в DNS, платформа идёт на адрес %s" % (names[0], ip))
+        return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names}, ip)
+    finally:
+        for path in _param_paths(cmd):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def _xvfb_log_tail(path):
@@ -757,7 +819,7 @@ def _launch(cmd, env, host_map=None, fallback="", fallback_any=False):
 
 def _server_from_cmd(cmd):
     pending = False
-    for item in cmd:
+    for item in _cmd_items(cmd):
         text = str(item).strip()
         if pending:
             return text.strip('"').split("\\")[0].split(":")[0]
