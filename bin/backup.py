@@ -250,6 +250,34 @@ def _utf8_locale():
     return found
 
 
+def _built_locale():
+    root = os.path.join(VAR, "locale")
+    name = "en_US.utf8"
+    dest = os.path.join(root, name)
+    if os.path.isdir(dest) and os.listdir(dest):
+        return name, root
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError:
+        return "", ""
+    try:
+        proc = subprocess.run(
+            ["localedef", "-c", "-f", "UTF-8", "-i", "en_US", dest],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return "", ""
+    if proc.returncode == 0 and os.path.isdir(dest):
+        return name, root
+    return "", ""
+
+
+def _ensure_utf8_locale():
+    name = _utf8_locale()
+    if name:
+        return name, ""
+    return _built_locale()
+
+
 def _drop_locale_noise(text):
     kept = []
     for line in (text or "").splitlines():
@@ -277,10 +305,12 @@ def env_for(binary, task_id=""):
     env["TMPDIR"] = tmp
     env["TMP"] = tmp
     env["TEMP"] = tmp
-    name = _utf8_locale()
+    name, locpath = _ensure_utf8_locale()
     if name:
         env["LANG"] = name
         env["LC_ALL"] = name
+        if locpath:
+            env["LOCPATH"] = locpath
     else:
         env.pop("LANG", None)
         env.pop("LC_ALL", None)
@@ -348,7 +378,7 @@ def _param_text(value, always_quote=False):
 
 def _write_designer_file(lines):
     path = os.path.join(_param_dir(), "designer-%s-%s.par" % (os.getpid(), binascii.hexlify(os.urandom(8)).decode()))
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+    with open(path, "w", encoding="utf-8-sig", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
     try:
         os.chmod(path, 0o600)
@@ -395,6 +425,11 @@ def designer_cmd(task, binary, extra):
         target = "/S" + _param_text(server_ref(task))
     user = (task.get("user") or "").strip()
     password = task.get("pass") or ""
+    secret = []
+    if user:
+        secret.append("/N" + _param_text(user, True))
+    if password != "":
+        secret.append("/P" + _param_text(password, True))
     cmd = [
         binary,
         "DESIGNER",
@@ -404,13 +439,11 @@ def designer_cmd(task, binary, extra):
         "/WA-",
         target,
     ]
-    if user:
-        cmd += ["/N", user]
     for item in extra:
         text = str(item)
         cmd.append(_param_text(text) if any(ch in text for ch in ' \t') else text)
-    if password != "":
-        cmd.append("/@" + _write_designer_file(["/P" + password]))
+    if secret:
+        cmd.append("@" + _write_designer_file(secret))
     return cmd
 
 
@@ -598,7 +631,12 @@ def human_1c(text, code):
     if "занят" in low or "уже открыт" in low or "exclusive" in low or ("конфигуратор" in low and "запущен" in low):
         return "База уже открыта другим заданием или конфигуратором. Дождитесь его окончания."
     if "not authenticated" in low or "не аутентифицирован" in low or "идентификац" in low or "неверное имя или пароль" in low or "authentication failed" in low or "user name or password" in low:
-        return "Пользователь или пароль базы не подошли. Нужен пользователь информационной базы, не администратор кластера."
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        tail = lines[-1][:240] if lines else ""
+        msg = "Пользователь или пароль базы не подошли. Нужен пользователь информационной базы, не администратор кластера."
+        if tail and tail not in msg:
+            return "%s %s" % (msg, tail)
+        return msg
     if "информационная база не обнаружена" in low or "infobase not found" in low:
         return "База с таким именем на сервере не найдена."
     if "сервер недоступ" in low or "connection refused" in low or "could not connect" in low or "не удалось соединиться" in low:
