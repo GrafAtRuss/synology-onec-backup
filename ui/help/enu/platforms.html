@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html class="img-no-display"><head><meta charset="UTF-8"><title>Платформы</title>
+<html class="img-no-display"><head><meta charset="UTF-8"><title>Platform</title>
 <link href="/webman/help/help.css" rel="stylesheet" type="text/css"></head>
 <body>
-<h1>Платформы 1С</h1>
-<p>Кнопка с коробкой в списке заданий открывает загрузку платформ. Можно держать несколько версий одновременно. При создании задания выбирается одна из загруженных.</p>
-<p>Подходят файлы дистрибутива клиента: <b>.run</b>, <b>.deb</b>, <b>.tar.gz</b> и <b>.zip</b>. Пакет сам достаёт программу 1cv8 и не требует прав администратора Linux. Если сборка для другого процессора, она появится в списке, но выбрать её в задании нельзя.</p>
-<p>Удаление платформы не удаляет уже сделанные копии. Пока задание использует платформу, удалить её нельзя.</p>
+<h1>1C platform</h1>
+<p>The box button opens platform upload. Use the full Linux distribution for the same CPU as the NAS: <b>setup-full-….zip</b> or <b>setup-full-….run</b>, or a <b>.deb</b>, <b>.rpm</b> or <b>.tar.gz</b> set. The package unpacks the installer itself and does not need administrator rights. The result must contain the Designer binary 1cv8 and the rac utility.</p>
+<p>A thin client, a Windows build and a build for another processor are rejected. If the installer cannot start on the NAS, unpack setup-full on any Linux computer of the same architecture and upload an archive of the folder that contains 1cv8 and rac.</p>
+<p>Several versions can be kept at once. A task uses one of them. Deleting a platform does not delete backups already made. A platform that a task still uses cannot be deleted.</p>
 <script src="../nav.js"></script>
 </body></html>

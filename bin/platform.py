@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Загрузка дистрибутивов платформы 1С без прав root."""
+"""Загрузка дистрибутивов платформы 1С без прав root.
+
+Официальный файл с сайта 1С — это zip, внутри которого установщик
+setup-full-….run (InstallBuilder), а не готовая папка с 1cv8.
+Старые поставки — набор .deb/.rpm в tar.gz. Пакет раскрывает все эти виды сам.
+"""
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 
@@ -15,6 +22,7 @@ VAR = "/var/packages/OneCBackup/var"
 PLATFORMS = os.path.join(VAR, "platforms")
 META = os.path.join(VAR, "platforms.json")
 VERSION_RX = re.compile(r"(8\.\d+\.\d+\.\d+)")
+NAMES = {"x86_64": "64-bit Intel/AMD", "aarch64": "64-bit ARM", "i386": "32-bit Intel"}
 
 
 def nas_arch():
@@ -23,6 +31,8 @@ def nas_arch():
         return "aarch64"
     if machine in ("x86_64", "amd64"):
         return "x86_64"
+    if machine in ("i386", "i686"):
+        return "i386"
     return machine
 
 
@@ -35,7 +45,7 @@ def elf_arch(path):
     if hdr[:4] != b"\x7fELF" or len(hdr) < 20:
         return ""
     machine = int.from_bytes(hdr[18:20], "little")
-    return {62: "x86_64", 183: "aarch64", 40: "arm"}.get(machine, "")
+    return {62: "x86_64", 183: "aarch64", 3: "i386", 40: "arm"}.get(machine, "")
 
 
 def _read():
@@ -93,10 +103,15 @@ def remove(platform_id):
 
 
 def _safe_join(root, name):
-    dest = os.path.realpath(os.path.join(root, name))
-    root_real = os.path.realpath(root)
-    if dest != root_real and not dest.startswith(root_real + os.sep):
+    name = (name or "").replace("\\", "/").lstrip("/")
+    if not name or name.startswith("../") or "/../" in ("/" + name):
         return ""
+    dest = os.path.normpath(os.path.join(root, name))
+    root_real = os.path.realpath(root)
+    dest_parent = os.path.realpath(os.path.dirname(dest))
+    if dest_parent != root_real and not dest_parent.startswith(root_real + os.sep):
+        if os.path.realpath(dest) != root_real:
+            return ""
     return dest
 
 
@@ -109,42 +124,84 @@ def _tick(progress, pct, message):
         pass
 
 
+def _drop_cache(path):
+    if not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _place_link(dest, target, linkname):
+    if not linkname or linkname.startswith("/") or linkname.startswith("\\"):
+        return
+    parts = linkname.replace("\\", "/").split("/")
+    if any(part == ".." for part in parts):
+        return
+    try:
+        if os.path.lexists(target):
+            os.remove(target)
+        os.symlink(linkname, target)
+    except OSError:
+        pass
+
+
+def _write_file(target, src, mode):
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "wb") as out:
+        shutil.copyfileobj(src, out, 1024 * 1024)
+    _drop_cache(target)
+    if mode & 0o111:
+        os.chmod(target, 0o755)
+
+
 def _extract_tar(path, dest, progress=None):
     with tarfile.open(path, "r:*") as tar:
         members = []
         for member in tar.getmembers():
             target = _safe_join(dest, member.name)
-            if not target or member.issym() or member.islnk():
+            if not target:
                 continue
             members.append((member, target))
-        total = sum(member.size for member, _target in members if member.isfile()) or 1
+        files = [item for item in members if item[0].isfile()]
+        total = sum(member.size for member, _target in files) or 1
         done = 0
         last = -1
         for member, target in members:
             if member.isdir():
                 os.makedirs(target, exist_ok=True)
                 continue
-            if not member.isfile():
-                continue
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            src = tar.extractfile(member)
-            if src is None:
-                continue
-            with open(target, "wb") as out:
-                shutil.copyfileobj(src, out, 1024 * 1024)
-            _drop_cache(target)
-            if member.mode & 0o111:
-                os.chmod(target, 0o755)
-            done += member.size
-            pct = 8 + int(42 * done / total)
-            if pct != last:
-                last = pct
-                _tick(progress, pct, "Распаковка дистрибутива")
+            if member.isfile():
+                src = tar.extractfile(member)
+                if src is None:
+                    continue
+                _write_file(target, src, member.mode)
+                done += member.size
+                pct = 8 + int(42 * done / total)
+                if pct != last:
+                    last = pct
+                    _tick(progress, pct, "Распаковка дистрибутива")
+        for member, target in members:
+            if member.issym():
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                _place_link(dest, target, member.linkname or "")
+            elif member.islnk():
+                source = _safe_join(dest, member.linkname or "")
+                if source and os.path.isfile(source):
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    shutil.copy2(source, target)
 
 
 def _extract_zip(path, dest, progress=None):
     with zipfile.ZipFile(path) as archive:
-        infos = archive.infolist()
+        infos = [info for info in archive.infolist() if _safe_join(dest, info.filename)]
         total = sum(info.file_size for info in infos if not info.is_dir()) or 1
         done = 0
         last = -1
@@ -159,11 +216,68 @@ def _extract_zip(path, dest, progress=None):
             with archive.open(info) as src, open(target, "wb") as out:
                 shutil.copyfileobj(src, out, 1024 * 1024)
             _drop_cache(target)
+            unix = (info.external_attr >> 16) & 0o777
+            if unix & 0o111:
+                os.chmod(target, 0o755)
             done += info.file_size
             pct = 8 + int(42 * done / total)
             if pct != last:
                 last = pct
                 _tick(progress, pct, "Распаковка дистрибутива")
+
+
+def _zstd_to_file(src_path, dst_path):
+    import ctypes
+    lib = ctypes.CDLL("libzstd.so.1")
+    lib.ZSTD_createDCtx.restype = ctypes.c_void_p
+    lib.ZSTD_freeDCtx.argtypes = [ctypes.c_void_p]
+    lib.ZSTD_freeDCtx.restype = ctypes.c_size_t
+    lib.ZSTD_decompressStream.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.ZSTD_decompressStream.restype = ctypes.c_size_t
+    lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+    lib.ZSTD_isError.restype = ctypes.c_uint
+    lib.ZSTD_DStreamInSize.restype = ctypes.c_size_t
+    lib.ZSTD_DStreamOutSize.restype = ctypes.c_size_t
+
+    class InBuf(ctypes.Structure):
+        _fields_ = [("src", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+    class OutBuf(ctypes.Structure):
+        _fields_ = [("dst", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+    ctx = lib.ZSTD_createDCtx()
+    if not ctx:
+        raise RuntimeError("На NAS нет распаковки zstd")
+    try:
+        in_size = max(int(lib.ZSTD_DStreamInSize() or 0), 1024 * 128)
+        out_size = max(int(lib.ZSTD_DStreamOutSize() or 0), 1024 * 256)
+        in_buf = ctypes.create_string_buffer(in_size)
+        out_buf = ctypes.create_string_buffer(out_size)
+        with open(src_path, "rb") as src, open(dst_path, "wb") as dst:
+            while True:
+                blob = src.read(in_size)
+                if not blob:
+                    break
+                in_buf.value = blob
+                inn = InBuf(ctypes.addressof(in_buf), len(blob), 0)
+                while inn.pos < inn.size:
+                    out = OutBuf(ctypes.addressof(out_buf), out_size, 0)
+                    code = lib.ZSTD_decompressStream(ctx, ctypes.byref(out), ctypes.byref(inn))
+                    if lib.ZSTD_isError(code):
+                        raise RuntimeError("Архив zstd повреждён")
+                    if out.pos:
+                        dst.write(out_buf.raw[:out.pos])
+    finally:
+        lib.ZSTD_freeDCtx(ctx)
+
+
+def _open_tar_stream(path):
+    lower = path.lower()
+    if lower.endswith(".zst"):
+        raw = path + ".tar"
+        _zstd_to_file(path, raw)
+        return tarfile.open(raw, "r:*"), raw
+    return tarfile.open(path, "r:*"), ""
 
 
 def _extract_deb(path, dest, progress=None):
@@ -203,51 +317,379 @@ def _extract_deb(path, dest, progress=None):
                     break
                 out.write(blob)
                 left -= len(blob)
+    tar = None
+    extra = ""
     try:
-        _extract_tar(tmp, dest, progress)
+        tar, extra = _open_tar_stream(tmp)
+        _extract_open_tar(tar, dest, progress)
     finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if tar is not None:
+            tar.close()
+        for item in (tmp, extra):
+            if item:
+                try:
+                    os.remove(item)
+                except OSError:
+                    pass
 
 
-def _extract_run(path, dest, progress=None):
+def _extract_open_tar(tar, dest, progress=None):
+    members = []
+    for member in tar.getmembers():
+        target = _safe_join(dest, member.name)
+        if target:
+            members.append((member, target))
+    files = [item for item in members if item[0].isfile()]
+    total = sum(member.size for member, _target in files) or 1
+    done = 0
+    last = -1
+    for member, target in members:
+        if member.isdir():
+            os.makedirs(target, exist_ok=True)
+        elif member.isfile():
+            src = tar.extractfile(member)
+            if src is None:
+                continue
+            _write_file(target, src, member.mode)
+            done += member.size
+            pct = 20 + int(40 * done / total)
+            if pct != last:
+                last = pct
+                _tick(progress, pct, "Распаковка пакетов платформы")
+    for member, target in members:
+        if member.issym():
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            _place_link(dest, target, member.linkname or "")
+        elif member.islnk():
+            source = _safe_join(dest, member.linkname or "")
+            if source and os.path.isfile(source):
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copy2(source, target)
+
+
+def _read_rpm_header(handle):
+    start = handle.tell()
+    magic = handle.read(8)
+    if magic != b"\x8e\xad\xe8\x01\x00\x00\x00\x00":
+        raise RuntimeError("Пакет .rpm повреждён")
+    nindex, hsize = struct.unpack(">II", handle.read(8))
+    if nindex > 100000 or hsize > 64 * 1024 * 1024:
+        raise RuntimeError("Пакет .rpm повреждён")
+    index = handle.read(nindex * 16)
+    store = handle.read(hsize)
+    end = handle.tell()
+    handle.seek((8 - ((end - start) % 8)) % 8, os.SEEK_CUR)
+    found = {}
+    for i in range(nindex):
+        tag, typ, offset, _count = struct.unpack(">IIII", index[i * 16:(i + 1) * 16])
+        if typ in (6, 8, 9) and offset < len(store):
+            found[tag] = store[offset:].split(b"\x00", 1)[0].decode("utf-8", "replace")
+    return found
+
+
+def _extract_cpio(path, dest):
+    with open(path, "rb") as handle:
+        while True:
+            magic = handle.read(6)
+            if not magic:
+                break
+            if magic not in (b"070701", b"070702"):
+                raise RuntimeError("В пакете .rpm нестандартный архив")
+            fields = [int(handle.read(8), 16) for _ in range(13)]
+            mode, filesize, namesize = fields[1], fields[6], fields[11]
+            name = handle.read(namesize).split(b"\x00", 1)[0].decode("utf-8", "replace")
+            handle.read((4 - ((110 + namesize) % 4)) % 4)
+            data = handle.read(filesize)
+            handle.read((4 - (filesize % 4)) % 4)
+            if name in ("TRAILER!!!", "TRAILER!!"):
+                break
+            target = _safe_join(dest, name)
+            if not target or name in (".", "./"):
+                if target:
+                    os.makedirs(target, exist_ok=True)
+                continue
+            kind = mode & 0o170000
+            if kind == 0o040000:
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if kind == 0o120000:
+                _place_link(dest, target, data.split(b"\x00", 1)[0].decode("utf-8", "replace"))
+                continue
+            with open(target, "wb") as out:
+                out.write(data)
+            if mode & 0o111:
+                os.chmod(target, 0o755)
+
+
+def _extract_rpm(path, dest, progress=None):
+    _tick(progress, 18, "Распаковка пакета rpm")
+    tmp_payload = os.path.join(dest, ".rpm-payload")
+    tmp_cpio = os.path.join(dest, ".rpm-cpio")
+    os.makedirs(dest, exist_ok=True)
+    try:
+        with open(path, "rb") as handle:
+            lead = handle.read(96)
+            if lead[:4] != b"\xed\xab\xee\xdb":
+                raise RuntimeError("Файл .rpm повреждён")
+            _read_rpm_header(handle)
+            main = _read_rpm_header(handle)
+            comp = (main.get(1125) or "gzip").lower()
+            with open(tmp_payload, "wb") as out:
+                shutil.copyfileobj(handle, out, 1024 * 1024)
+        if comp in ("gzip", "gz"):
+            import gzip
+            with gzip.open(tmp_payload, "rb") as src, open(tmp_cpio, "wb") as out:
+                shutil.copyfileobj(src, out, 1024 * 1024)
+        elif comp in ("xz", "lzma"):
+            import lzma
+            with lzma.open(tmp_payload, "rb") as src, open(tmp_cpio, "wb") as out:
+                shutil.copyfileobj(src, out, 1024 * 1024)
+        elif comp in ("zstd", "zst"):
+            _zstd_to_file(tmp_payload, tmp_cpio)
+        else:
+            shutil.copyfile(tmp_payload, tmp_cpio)
+        _extract_cpio(tmp_cpio, dest)
+    finally:
+        for item in (tmp_payload, tmp_cpio):
+            try:
+                os.remove(item)
+            except OSError:
+                pass
+
+
+def _arch_from_name(path):
+    name = os.path.basename(path).lower()
+    if "aarch64" in name or "arm64" in name:
+        return "aarch64"
+    if "x86_64" in name or "amd64" in name:
+        return "x86_64"
+    if re.search(r"(^|[^a-z0-9])(i[3-6]86|x86)([^a-z0-9]|$)", name) and "x86_64" not in name:
+        return "i386"
+    return ""
+
+
+def _head(path, size=400000):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(size)
+    except OSError:
+        return b""
+
+
+def _run_kind(path):
+    head = _head(path)
+    if b"Makeself" in head or b"MAKESELF" in head:
+        return "makeself"
+    return "installbuilder"
+
+
+def _reject_arch(found):
+    need = nas_arch()
+    if not found or found == need:
+        return
+    raise RuntimeError(
+        "Эта сборка для %s, а NAS работает на %s. Загрузите полный дистрибутив Linux именно для %s."
+        % (NAMES.get(found, found), NAMES.get(need, need), NAMES.get(need, need))
+    )
+
+
+def _extract_makeself(path, dest, progress=None):
     _tick(progress, 12, "Распаковка установщика")
+    os.chmod(path, 0o755)
     proc = subprocess.run(
-        ["sh", path, "--noexec", "--target", dest],
+        ["/bin/sh", path, "--noexec", "--target", dest],
         capture_output=True, text=True, timeout=1800)
     if proc.returncode != 0 and not os.listdir(dest):
         raise RuntimeError("Не удалось раскрыть установщик .run")
-    _tick(progress, 48, "Распаковка установщика")
+
+
+def _unshare_bin():
+    for cand in ("/usr/bin/unshare", "/bin/unshare", shutil.which("unshare") or ""):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _watch_growth(folder, progress, stop):
+    while not stop.wait(1.2):
+        total = 0
+        for root, _dirs, files in os.walk(folder):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+        pct = 22 + min(48, int(total / (20 * 1024 * 1024)))
+        _tick(progress, pct, "Распаковка платформы")
+
+
+def _extract_installbuilder(path, dest, progress=None):
+    found = elf_arch(path) or _arch_from_name(path)
+    _reject_arch(found)
+    unshare = _unshare_bin()
+    if not unshare:
+        raise RuntimeError(
+            "На этой системе нельзя безопасно раскрыть установщик setup-full. "
+            "Загрузите архив уже установленной платформы: папку, в которой лежат файлы 1cv8 и rac."
+        )
+    _tick(progress, 16, "Распаковка установщика платформы")
+    os.chmod(path, 0o755)
+    rootopt = os.path.join(dest, "rootopt")
+    etcopy = os.path.join(dest, "etc-copy")
+    work = os.path.join(dest, "work")
+    logs = os.path.join(dest, "logs")
+    for folder in (rootopt, etcopy, work, logs):
+        os.makedirs(folder, exist_ok=True)
+    for name in ("os-release", "passwd", "group", "nsswitch.conf", "ld.so.cache", "ld.so.conf"):
+        src = os.path.join("/etc", name)
+        if os.path.isfile(src):
+            try:
+                shutil.copy2(src, os.path.join(etcopy, name))
+            except OSError:
+                pass
+    script = os.path.join(dest, "run-install.sh")
+    with open(script, "w", encoding="utf-8") as handle:
+        handle.write("""#!/bin/sh
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+DEST="$1"
+INST="$2"
+mkdir -p "$DEST/rootopt" "$DEST/etc-copy" "$DEST/work" "$DEST/logs"
+mount --bind "$DEST/rootopt" /opt || exit 42
+mount --bind "$DEST/etc-copy" /etc || exit 43
+cd "$DEST/work" || exit 44
+chmod 755 "$INST" 2>/dev/null || true
+run() {
+  "$INST" "$@" >>"$DEST/logs/installer.log" 2>&1
+  echo "exit:$?" >>"$DEST/logs/installer.log"
+}
+run --mode unattended --unattendedmodeui none --prefix /opt/1cv8 \\
+  --enable-components client_full,server,server_admin,ru \\
+  --disable-components desktop_icons,liberica_jre,integrity_monitoring
+if ! find "$DEST/rootopt" "$DEST/work" -type f -name 1cv8 2>/dev/null | grep -q .; then
+  run --mode unattended --unattendedmodeui none --prefix /opt/1cv8
+fi
+exit 0
+""")
+    os.chmod(script, 0o755)
+    stop = threading.Event()
+    watcher = threading.Thread(target=_watch_growth, args=(dest, progress, stop), daemon=True)
+    watcher.start()
+    try:
+        proc = subprocess.run(
+            [unshare, "--user", "--map-root-user", "--mount", "--propagation", "private",
+             "/bin/sh", script, dest, os.path.abspath(path)],
+            capture_output=True, text=True, timeout=3600)
+    finally:
+        stop.set()
+    note = os.path.join(logs, "wrapper.log")
+    with open(note, "w", encoding="utf-8") as handle:
+        handle.write((proc.stdout or "")[-4000:])
+        handle.write("\n")
+        handle.write((proc.stderr or "")[-4000:])
+        handle.write("\ncode:%s\n" % proc.returncode)
+    if proc.returncode in (42, 43):
+        raise RuntimeError(
+            "Не удалось изолировать установщик платформы. Загрузите архив папки, в которой уже лежат 1cv8 и rac."
+        )
+
+
+def _kind_of(path):
+    lower = os.path.basename(path).lower()
+    if lower.endswith(".deb"):
+        return "deb"
+    if lower.endswith(".rpm"):
+        return "rpm"
+    if lower.endswith(".run"):
+        return "run"
+    if lower.endswith(".zip"):
+        return "zip"
+    if lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar")):
+        return "tar"
+    head = _head(path, 8)
+    if head.startswith(b"!<arch>"):
+        return "deb"
+    if head[:4] == b"\xed\xab\xee\xdb":
+        return "rpm"
+    if head[:4] == b"PK\x03\x04":
+        return "zip"
+    if head[:4] == b"\x7fELF" or head.startswith(b"#!"):
+        return "run"
+    if head[:2] == b"\x1f\x8b" or head[:6] == b"\xfd7zXZ\x00":
+        return "tar"
+    return ""
 
 
 def _extract_one(path, dest, progress=None):
     os.makedirs(dest, exist_ok=True)
-    lower = path.lower()
-    if lower.endswith(".deb"):
+    kind = _kind_of(path)
+    if kind == "deb":
         _extract_deb(path, dest, progress)
-    elif lower.endswith(".run"):
+    elif kind == "rpm":
+        _extract_rpm(path, dest, progress)
+    elif kind == "run":
         _extract_run(path, dest, progress)
-    elif lower.endswith(".zip"):
+    elif kind == "zip":
         _extract_zip(path, dest, progress)
-    elif lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar")):
+    elif kind == "tar":
         _extract_tar(path, dest, progress)
     else:
-        raise RuntimeError("Нужен дистрибутив платформы: .run, .deb, .tar.gz или .zip")
+        raise RuntimeError(
+            "Нужен полный дистрибутив платформы Linux: setup-full в виде .zip или .run, "
+            "либо пакеты .deb, .rpm или .tar.gz. Тонкий клиент и сборка Windows не подходят."
+        )
 
 
-def _nested_debs(dest):
+def _extract_run(path, dest, progress=None):
+    if _run_kind(path) == "makeself":
+        _extract_makeself(path, dest, progress)
+        if _find_binary(dest) or _nested_candidates(dest):
+            return
+    _extract_installbuilder(path, dest, progress)
+
+
+def _nested_candidates(dest):
     found = []
     for root, _dirs, files in os.walk(dest):
+        if "/logs" in root or root.endswith("/logs"):
+            continue
         for name in files:
-            if name.lower().endswith(".deb"):
-                found.append(os.path.join(root, name))
-    for deb in found:
+            lower = name.lower()
+            if lower.endswith((".deb", ".rpm", ".run", ".zip", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar")):
+                path = os.path.join(root, name)
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                if size < 100000 and not lower.endswith((".deb", ".rpm")):
+                    continue
+                found.append(path)
+    found.sort(key=lambda item: os.path.getsize(item), reverse=True)
+    return found
+
+
+def _unpack_nested(dest, progress, depth=0, seen=None):
+    if depth > 3 or _find_binary(dest):
+        return
+    seen = seen if seen is not None else set()
+    for path in _nested_candidates(dest):
+        if _find_binary(dest):
+            return
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        sub = os.path.join(dest, ".unpack-%d" % len(seen))
+        os.makedirs(sub, exist_ok=True)
+        _tick(progress, min(74, 30 + depth * 8), "Распаковка вложенного дистрибутива")
         try:
-            _extract_deb(deb, dest)
+            _extract_one(path, sub, progress)
+        except RuntimeError:
+            raise
         except Exception:
             continue
+        if not _find_binary(sub):
+            _unpack_nested(sub, progress, depth + 1, seen)
 
 
 def _find_binary(dest):
@@ -255,11 +697,17 @@ def _find_binary(dest):
     for root, _dirs, files in os.walk(dest):
         if "1cv8" in files:
             path = os.path.join(root, "1cv8")
-            if os.path.isfile(path) and os.path.getsize(path) > 1000:
+            if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) > 1000:
                 hits.append(path)
+            elif os.path.isfile(path) and os.path.islink(path):
+                try:
+                    if os.path.getsize(path) > 1000:
+                        hits.append(path)
+                except OSError:
+                    pass
     if not hits:
         return ""
-    hits.sort(key=lambda item: (("client" not in item.lower()), len(item)))
+    hits.sort(key=lambda item: (("client" in item.lower()), len(item)))
     return hits[0]
 
 
@@ -271,29 +719,69 @@ def _guess_version(binary, original_name):
     return ""
 
 
-def _find_named(dest, name):
+def _find_named(dest, name, minimum):
     hits = []
     for root, _dirs, files in os.walk(dest):
         if name in files:
             path = os.path.join(root, name)
-            if os.path.isfile(path) and os.path.getsize(path) > 10000:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if os.path.isfile(path) and size > minimum:
                 hits.append(path)
     return hits
 
 
-def _drop_cache(path):
-    if not hasattr(os, "posix_fadvise"):
-        return
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+def _log_tail(dest):
+    chunks = []
+    for root, _dirs, files in os.walk(dest):
+        for name in files:
+            if name.endswith(".log"):
+                try:
+                    with open(os.path.join(root, name), encoding="utf-8", errors="replace") as handle:
+                        chunks.append(handle.read()[-2500:])
+                except OSError:
+                    pass
+    return "\n".join(chunks).lower()
+
+
+def _explain_missing(dest, original_name):
+    names = []
+    for root, _dirs, files in os.walk(dest):
+        for name in files:
+            names.append(name.lower())
+    blob = " ".join(names)
+    original = (original_name or "").lower()
+    if any(name.endswith(".exe") or name.endswith(".msi") for name in names) or "windows" in original:
+        return "Это дистрибутив Windows. Нужен полный дистрибутив Linux: файл setup-full-….zip или setup-full-….run."
+    if "1cv8c" in names and "1cv8" not in names:
+        return "Это тонкий клиент: в нём нет конфигуратора. Загрузите полный дистрибутив setup-full для Linux, не setup-thin."
+    if any(mark in original for mark in ("setup-thin", "client_thin", "thin.client", "thin-client")):
+        return "Это тонкий клиент. Для копий нужен полный дистрибутив setup-full той же разрядности, что и NAS."
+    tail = _log_tail(dest)
+    if "operation not permitted" in tail or "user namespace" in tail:
+        return (
+            "NAS не разрешил распаковку установщика без прав администратора. "
+            "На любом Linux той же разрядности установите setup-full в отдельную папку и загрузите архив этой папки. "
+            "В ней должны лежать файлы 1cv8 и rac."
+        )
+    if "glibc" in tail or "shared librar" in tail or "error while loading" in tail:
+        return (
+            "Установщик платформы не запустился на NAS: не хватает системной библиотеки. "
+            "На любом Linux той же разрядности распакуйте setup-full в отдельную папку и загрузите архив этой папки. "
+            "В ней должны лежать файлы 1cv8 и rac."
+        )
+    if ".run" in blob or original.endswith(".run") or original.endswith(".zip"):
+        return (
+            "В файле не нашёлся конфигуратор 1cv8. Нужен полный дистрибутив Linux setup-full "
+            "(zip или run) для этого NAS, а не тонкий клиент и не сборка Windows. "
+            "Если это уже setup-full, загрузите архив папки, в которой после установки лежат 1cv8 и rac."
+        )
+    return (
+        "В файле нет конфигуратора 1cv8. Загрузите полный дистрибутив платформы Linux (setup-full) "
+        "для этого NAS: zip, run, deb, rpm или tar.gz."
+    )
 
 
 def _job_update(ident, **fields):
@@ -337,6 +825,7 @@ def install_detached(upload_path, original_name, ident):
 
 
 def install(upload_path, original_name, progress=None):
+    os.makedirs(VAR, exist_ok=True)
     stage = tempfile.mkdtemp(prefix="onec-plat-", dir=VAR)
     try:
         _tick(progress, 6, "Распаковка дистрибутива")
@@ -345,44 +834,41 @@ def install(upload_path, original_name, progress=None):
         except RuntimeError:
             raise
         except Exception:
-            raise RuntimeError("Файл не похож на дистрибутив платформы 1С. Нужен полный setup-full для Linux: .run, .deb, .tar.gz или .zip.")
-        _tick(progress, 58, "Проверка сборки")
+            raise RuntimeError(
+                "Файл не похож на дистрибутив платформы 1С. Нужен полный setup-full для Linux: zip, run, deb, rpm или tar.gz."
+            )
+        if not _find_binary(stage):
+            _tick(progress, 48, "Поиск файлов платформы")
+            _unpack_nested(stage, progress)
+        _tick(progress, 80, "Проверка сборки")
         binary = _find_binary(stage)
         if not binary:
-            _tick(progress, 62, "Проверка вложенных пакетов")
-            _nested_debs(stage)
-            binary = _find_binary(stage)
-        if not binary:
-            raise RuntimeError(
-                "В файле нет конфигуратора 1cv8. Тонкий клиент не подходит. "
-                "Загрузите полный дистрибутив платформы Linux (setup-full) для этого NAS."
-            )
+            raise RuntimeError(_explain_missing(stage, original_name))
         with open(binary, "rb") as handle:
             magic = handle.read(4)
         if magic[:4] != b"\x7fELF":
             raise RuntimeError("Это не сборка Linux. Нужен полный дистрибутив платформы для Linux, не Windows и не macOS.")
         arch = elf_arch(binary) or ""
         need = nas_arch()
-        names = {"x86_64": "64-bit Intel/AMD", "aarch64": "64-bit ARM"}
         if arch != need:
             raise RuntimeError(
                 "Эта сборка для %s, а NAS работает на %s. Загрузите полный дистрибутив Linux именно для %s."
-                % (names.get(arch, arch or "другой архитектуры"), names.get(need, need), names.get(need, need))
+                % (NAMES.get(arch, arch or "другой архитектуры"), NAMES.get(need, need), NAMES.get(need, need))
             )
         if os.path.getsize(binary) < 200000:
             raise RuntimeError("Файл 1cv8 слишком мал и не является рабочей платформой.")
-        rac_hits = [path for path in _find_named(stage, "rac") if elf_arch(path) == need]
+        rac_hits = [path for path in _find_named(stage, "rac", 10000) if elf_arch(path) == need]
         if not rac_hits:
             raise RuntimeError(
-                "Эта сборка не подойдёт: рядом с 1cv8 нет утилиты rac, без неё нельзя показать список баз. "
-                "Нужен полный дистрибутив Linux (setup-full), а не тонкий клиент и не отдельная серверная часть."
+                "Конфигуратор есть, но рядом нет утилиты rac. Нужен полный дистрибутив setup-full "
+                "(толстый клиент и администрирование сервера), а не только тонкий клиент и не одна серверная часть."
             )
-        _tick(progress, 82, "Подготовка файлов платформы")
+        _tick(progress, 88, "Подготовка файлов платформы")
         version = _guess_version(binary, original_name) or "без-номера"
         ident = "%s-%s" % (version, arch)
-        root = os.path.dirname(binary)
+        root = os.path.dirname(os.path.realpath(binary))
         rac_src = rac_hits[0]
-        if os.path.dirname(rac_src) != root:
+        if os.path.dirname(os.path.realpath(rac_src)) != root:
             shutil.copy2(rac_src, os.path.join(root, "rac"))
             os.chmod(os.path.join(root, "rac"), 0o755)
         final = os.path.join(PLATFORMS, ident)
@@ -394,7 +880,7 @@ def install(upload_path, original_name, progress=None):
         rac_final = os.path.join(final, "rac")
         if not os.path.isfile(moved) or not os.path.isfile(rac_final):
             raise RuntimeError("Не удалось подготовить платформу")
-        for dirpath, dirnames, filenames in os.walk(final):
+        for dirpath, _dirnames, filenames in os.walk(final):
             os.chmod(dirpath, 0o755)
             for name in filenames:
                 full = os.path.join(dirpath, name)
@@ -403,8 +889,7 @@ def install(upload_path, original_name, progress=None):
                         os.chmod(full, 0o755)
                     except OSError:
                         pass
-        arch_name = names.get(arch, arch)
-        label = "%s, %s" % (version, arch_name)
+        label = "%s, %s" % (version, NAMES.get(arch, arch))
         row = {
             "id": ident,
             "version": version,
@@ -427,4 +912,3 @@ def install(upload_path, original_name, progress=None):
 if __name__ == "__main__":
     if len(sys.argv) > 3 and sys.argv[1] == "--install":
         install_detached(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")
-
