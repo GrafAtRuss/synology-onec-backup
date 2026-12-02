@@ -1067,7 +1067,12 @@ def _bases_from(text):
         if name.lower() in seen:
             continue
         seen.add(name.lower())
-        bases.append({"name": name, "descr": block.get("descr") or block.get("description") or "", "path": ""})
+        bases.append({
+            "name": name,
+            "descr": block.get("descr") or block.get("description") or "",
+            "path": "",
+            "id": block.get("infobase") or "",
+        })
     return bases
 
 
@@ -1242,6 +1247,8 @@ def list_server_bases(task, binary):
                 for item in got:
                     if item["name"].lower() not in known:
                         known.add(item["name"].lower())
+                        item["cluster"] = cluster
+                        item["port"] = port
                         bases.append(item)
                 break
             if _auth_failed(text):
@@ -1263,6 +1270,47 @@ def list_server_bases(task, binary):
         raise RuntimeError("Сервер ответил, но информационных баз в кластере нет.")
     bases.sort(key=lambda item: item["name"].lower())
     return bases
+
+
+def prove_server_user(task, binary):
+    name = (task.get("ib_name") or "").strip()
+    if not name:
+        raise RuntimeError("Выберите базу из списка.")
+    rows = list_server_bases(task)
+    match = None
+    for item in rows:
+        if item["name"].lower() == name.lower():
+            match = item
+            break
+    if not match:
+        raise RuntimeError("База «%s» не найдена в кластере." % name)
+    if not match.get("id") or not match.get("cluster"):
+        raise RuntimeError("Сервер не сообщил идентификатор базы «%s»." % name)
+    rac = rac_binary(binary)
+    host = (task.get("server_host") or "").strip()
+    if not host and task.get("server"):
+        host = str(task.get("server")).split("\\")[0].split(":")[0]
+    ip = _ipv4_of(host)
+    user = (task.get("user") or "").strip()
+    password = _ib_password(task)
+    addr = "%s:%s" % (host, match.get("port") or task.get("cluster_port") or "1540")
+    args = ["infobase", "info", "--cluster=%s" % match["cluster"], "--infobase=%s" % match["id"]]
+    cluster_user = (task.get("cluster_user") or "").strip()
+    if cluster_user:
+        args.append("--cluster-user=%s" % cluster_user)
+        args.append("--cluster-pwd=%s" % (task.get("cluster_pass") or ""))
+    if user:
+        args.append("--infobase-user=%s" % user)
+        args.append("--infobase-pwd=%s" % password)
+    args.append(addr)
+    env = env_for(binary, task.get("id") or "test")
+    _code, text = run_rac(rac, args, env, None, ip)
+    if _auth_failed(text) or _login_rejected(text):
+        raise RuntimeError("Пользователь или пароль базы не подошли. Нужен пользователь информационной базы, не администратор кластера.")
+    blocks = [block for block in parse_rac(text) if block.get("infobase") or block.get("name")]
+    if not blocks:
+        raise RuntimeError(_rac_tail(text) or "Не удалось войти в базу.")
+    return True
 
 
 def scan_file_bases(root):
@@ -1500,6 +1548,10 @@ def main():
             with open(req, encoding="utf-8") as handle:
                 task = json.load(handle)
             binary = require_platform(task)
+            if (task.get("ib_kind") or "server") != "file":
+                prove_server_user(task, binary)
+                print("Подключение к базе есть.")
+                return 0
             out_path = os.path.join(VAR, "test-connection.out")
             code, text = open_designer(task, binary, ["/DumpDBCfg", cfg, "/Out", out_path], out_path, 480, None, task.get("id") or "test")
             ready = os.path.isfile(cfg) and os.path.getsize(cfg) > 32
