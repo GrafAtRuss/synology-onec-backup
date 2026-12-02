@@ -283,20 +283,24 @@ def server_ref(task):
     return (task.get("server") or "").strip()
 
 
+def _onec_arg(flag, value):
+    return '%s"%s"' % (flag, str(value).replace('"', '""'))
+
+
 def designer_cmd(task, binary, extra):
     cmd = [binary, "DESIGNER", "/DisableStartupDialogs", "/DisableStartupMessages"]
     kind = task.get("ib_kind") or "server"
     if kind == "file":
-        cmd += ["/F", task.get("file_path") or ""]
+        cmd += [_onec_arg("/F", task.get("file_path") or "")]
     else:
-        cmd += ["/S", server_ref(task)]
+        cmd += [_onec_arg("/S", server_ref(task))]
     cmd += ["/WA-"]
     user = task.get("user") or ""
     password = task.get("pass") or ""
     if user:
-        cmd += ["/N", user]
+        cmd += [_onec_arg("/N", user)]
     if password != "":
-        cmd += ["/P", password]
+        cmd += [_onec_arg("/P", password)]
     cmd += extra
     return cmd
 
