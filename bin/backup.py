@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 
+import lic
 import platform as plats
 
 VAR = "/var/packages/OneCBackup/var"
@@ -418,6 +419,7 @@ def _cmd_items(cmd):
 
 
 def _ib_password(task):
+    task = open_task(task)
     password = task.get("pass") or ""
     if password == "":
         password = task.get("cluster_pass") or ""
@@ -468,7 +470,7 @@ def _login_rejected(text):
 
 def _dump_output(extra):
     for index, item in enumerate(extra):
-        if str(item) in ("/DumpDBCfg", "/DumpIB") and index + 1 < len(extra):
+        if str(item) in ("/DumpDBCfg", "/DumpIB", "/DumpCfg") and index + 1 < len(extra):
             return extra[index + 1]
     return ""
 
@@ -807,7 +809,7 @@ def rotate(task, folder):
     files = []
     for name in os.listdir(folder):
         path = os.path.join(folder, name)
-        if name.startswith(prefix) and name.endswith(".dt") and os.path.isfile(path):
+        if name.startswith(prefix) and (name.endswith(".dt") or name.endswith(".cf")) and os.path.isfile(path):
             files.append(path)
     files.sort(key=lambda item: os.path.getmtime(item), reverse=True)
     mode = task.get("rot_mode")
@@ -1456,6 +1458,7 @@ def list_bases(task):
 
 
 def backup_task(task):
+    task = open_task(task)
     binary = require_platform(task)
     folder = task.get("nas_dir") or ""
     if not folder.startswith("/volume"):
@@ -1469,12 +1472,13 @@ def backup_task(task):
     except OSError:
         raise RuntimeError("Нет права записать копию в %s. Выдайте пользователю OneCBackup запись в эту папку." % folder)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = "%s_%s.dt" % (prefix_of(task), stamp)
+    config = (task.get("object") or "base") == "config"
+    filename = "%s_%s.%s" % (prefix_of(task), stamp, "cf" if config else "dt")
     dest = os.path.join(folder, filename)
     out_path = os.path.join(VAR, "designer-%s.out" % re.sub(r"[^A-Za-z0-9_-]", "_", str(task.get("id") or "x")))
     name = task.get("name") or "Задание"
     set_status(running=True, task_id=task.get("id"), percent=8, phase="start", message="Запуск платформы 1С")
-    log("Выгрузка базы «%s» вместе с данными" % name)
+    log("Выгрузка %s «%s»" % ("конфигурации" if config else "базы", name))
     release_sessions(task, binary)
     begun = time.time()
     noted = [0]
@@ -1502,7 +1506,7 @@ def backup_task(task):
             noted[0] = elapsed
             log(message)
 
-    code, text = open_designer(task, binary, ["/DumpIB", dest, "/Out", out_path], out_path, 14400, tick, task.get("id"))
+    code, text = open_designer(task, binary, ["/DumpCfg" if config else "/DumpIB", dest, "/Out", out_path], out_path, 14400, tick, task.get("id"))
     if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
         if os.path.isfile(dest) and os.path.getsize(dest) < 64:
             os.remove(dest)
@@ -1511,34 +1515,39 @@ def backup_task(task):
             raw = re.sub(r"(/P)\S*", r"\1***", raw)
             raw = re.sub(r"(--(?:cluster|infobase|agent)-pwd=)\S*", r"\1***", raw)
             log(raw[-1200:])
-        raise RuntimeError(human_1c(text, code) if text or code else "Платформа 1С не смогла выгрузить базу")
+        raise RuntimeError(human_1c(text, code) if text or code else ("Платформа 1С не смогла выгрузить конфигурацию" if config else "Платформа 1С не смогла выгрузить базу"))
     log("Копия сохранена: %s" % dest)
     rotate(task, folder)
-    set_status(running=False, task_id=task.get("id"), percent=100, phase="done", message="База сохранена вместе с данными")
+    set_status(running=False, task_id=task.get("id"), percent=100, phase="done", message="Конфигурация сохранена" if config else "База сохранена вместе с данными")
 
 
 def restore_job(job):
+    job = open_task(job)
     task_id = job.get("task_id") or ""
     use_log(task_id)
     binary = require_platform(job)
     src = os.path.realpath(job.get("cf") or job.get("dt") or "")
-    if not src.startswith("/volume") or not src.lower().endswith(".dt") or not os.path.isfile(src):
-        raise RuntimeError("Выберите копию базы .dt на томе NAS")
+    low = src.lower()
+    if not src.startswith("/volume") or not (low.endswith(".dt") or low.endswith(".cf")) or not os.path.isfile(src):
+        raise RuntimeError("Выберите копию .dt или .cf на томе NAS")
+    config = low.endswith(".cf")
     out_path = os.path.join(VAR, "restore-%s.out" % re.sub(r"[^A-Za-z0-9_-]", "_", str(task_id or "x")))
-    name = job.get("name") or "база"
-    set_status(running=True, task_id=task_id, percent=10, phase="restore", message="Восстановление базы «%s»" % name)
-    log("Восстановление базы из %s" % os.path.basename(src))
+    name = job.get("name") or ("конфигурация" if config else "база")
+    where = job.get("ib_name") or job.get("server") or job.get("file_path") or name
+    set_status(running=True, task_id=task_id, percent=10, phase="restore", message="Восстановление в «%s»" % where)
+    log("Восстановление %s из %s в %s" % ("конфигурации" if config else "базы", os.path.basename(src), where))
 
     def tick(_text):
-        set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Восстановление базы «%s»" % name)
+        set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Восстановление в «%s»" % where)
 
-    code, text = open_designer(job, binary, ["/RestoreIB", src, "/Out", out_path], out_path, 14400, tick, task_id)
+    extra = ["/LoadCfg", src, "/UpdateDBCfg", "/Out", out_path] if config else ["/RestoreIB", src, "/Out", out_path]
+    code, text = open_designer(job, binary, extra, out_path, 14400, tick, task_id)
     if code != 0:
         raise RuntimeError(human_1c(text, code))
-    log("База восстановлена вместе с данными")
-    notify("База «%s» восстановлена" % name)
-    set_status(running=False, task_id=task_id, percent=100, phase="done", message="База восстановлена")
-    update_task_result(task_id, "ok", "База восстановлена")
+    log("Восстановление завершено")
+    notify("«%s» восстановлено в %s" % (name, where))
+    set_status(running=False, task_id=task_id, percent=100, phase="done", message="Восстановление завершено")
+    update_task_result(task_id, "ok", "Восстановление завершено")
 
 
 def book_name(task):
@@ -1556,12 +1565,12 @@ def collect_archives(folder, task):
     except OSError:
         return rows
     for name in names:
-        if not (name.startswith(prefix) and name.endswith(".dt")):
+        if not (name.startswith(prefix) and (name.endswith(".dt") or name.endswith(".cf"))):
             continue
         path = os.path.join(folder, name)
         if not os.path.isfile(path):
             continue
-        found = re.search(r"_(\d{8})_(\d{6})\.dt$", name)
+        found = re.search(r"_(\d{8})_(\d{6})\.(dt|cf)$", name)
         stamp = ""
         label = name
         if found:
@@ -1586,6 +1595,100 @@ def _task_from_disk(task):
     return dict(task)
 
 
+_SECRET = ("user", "pass", "cluster_user", "cluster_pass", "smb_user", "smb_pass")
+_prepared = False
+
+
+def book_key():
+    path = os.path.join(VAR, "book.key")
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) >= 32:
+            return open(path, "rb").read()[:32]
+    except OSError:
+        pass
+    key = os.urandom(32)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, key)
+        finally:
+            os.close(fd)
+        return key
+    except OSError:
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) >= 32:
+                return open(path, "rb").read()[:32]
+        except OSError:
+            pass
+    return key
+
+
+def seal_task(task):
+    out = dict(task or {})
+    key = None
+    for name in _SECRET:
+        value = out.get(name)
+        if value in (None, "", "********"):
+            continue
+        text = str(value)
+        if text.startswith("enc1."):
+            continue
+        if key is None:
+            key = book_key()
+        try:
+            out[name] = "enc1." + lic.aes_seal(text, key)
+        except Exception:
+            pass
+    return out
+
+
+def open_task(task):
+    out = dict(task or {})
+    key = None
+    for name in _SECRET:
+        value = str(out.get(name) or "")
+        if not value.startswith("enc1."):
+            continue
+        if key is None:
+            key = book_key()
+        try:
+            plain = lic.aes_open(value[5:], key)
+        except Exception:
+            plain = None
+        out[name] = plain if plain is not None else ""
+    return out
+
+
+def secrets_opened(raw, opened):
+    for name in _SECRET:
+        token = str((raw or {}).get(name) or "")
+        if token.startswith("enc1.") and not str((opened or {}).get(name) or ""):
+            return False
+    return True
+
+
+def prepare_store():
+    global _prepared
+    if _prepared:
+        return
+    try:
+        with open(TASKS, encoding="utf-8") as handle:
+            tasks = json.load(handle)
+    except Exception:
+        _prepared = True
+        return
+    if not isinstance(tasks, list):
+        _prepared = True
+        return
+    for task in tasks:
+        try:
+            write_task_book(open_task(task))
+        except Exception:
+            pass
+    _prepared = True
+
+
 def write_task_book(task):
     folder = os.path.realpath(task.get("nas_dir") or "")
     if not folder.startswith("/volume"):
@@ -1598,8 +1701,8 @@ def write_task_book(task):
     os.makedirs(folder, exist_ok=True)
     payload = {
         "kind": "synology-onec-backup-task",
-        "version": 2,
-        "task": fresh,
+        "version": 3,
+        "task": seal_task(fresh),
         "archives": collect_archives(folder, fresh),
     }
     dest = os.path.join(folder, book_name(fresh))

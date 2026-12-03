@@ -156,6 +156,9 @@ input[type="radio"], input[type="checkbox"] { width:16px; height:16px; max-width
           <div class="tree-head"><span>Информационные базы</span></div>
           <div class="tree-body" id="baseList"></div>
         </div>
+        <label class="hb-radio"><input type="radio" name="object" value="base" checked> База целиком, с данными</label>
+        <label class="hb-radio"><input type="radio" name="object" value="config"> Только конфигурация, без данных</label>
+        <div class="hint">Одно задание хранит одну базу. Для конфигурации создайте отдельное задание.</div>
         <div id="baseManual" style="display:none">
           <label>Имя базы, если его нет в списке</label><input id="w_manual" placeholder="buh">
         </div>
@@ -176,7 +179,7 @@ input[type="radio"], input[type="checkbox"] { width:16px; height:16px; max-width
           <button class="btn sec" type="button" onclick="createFolder()">Создать папку</button>
         </div>
         <input type="hidden" id="w_nas">
-        <div class="hint">Сюда сохраняется файл .dt — информационная база целиком, вместе с данными. Рядом пакет сам пишет файл задания.</div>
+        <div class="hint" id="nasHint">Сюда сохраняется файл .dt — информационная база целиком, вместе с данными. Рядом пакет сам пишет файл задания.</div>
       </div>
       <div class="step" id="s4">
         <label class="hb-check"><input type="checkbox" id="schedOn" checked onchange="toggleBlock('schedBox', this.checked)"> Включить расписание</label>
@@ -222,7 +225,7 @@ input[type="radio"], input[type="checkbox"] { width:16px; height:16px; max-width
   <div class="wiz">
     <h2>Подключить папку с копиями<button type="button" onclick="closeConnect()">×</button></h2>
     <div class="inner">
-      <div class="hint" style="margin-top:0">Выберите папку, в которой уже лежат файлы .dt. Файл задания хранится там же.</div>
+      <div class="hint" style="margin-top:0">Выберите папку, в которой уже лежат файлы .dt или .cf. Файл задания хранится там же.</div>
       <div class="tree" style="margin-top:10px">
         <div class="tree-head"><span id="conPath">Общие папки</span><button class="btn sec" type="button" onclick="pickConnect()">Выбрать</button></div>
         <div class="tree-body" id="conList"></div>
@@ -258,16 +261,31 @@ input[type="radio"], input[type="checkbox"] { width:16px; height:16px; max-width
 </div>
 
 <div class="mask" id="rmask">
-  <div class="wiz" style="width:560px">
-    <h2>Восстановление базы<button type="button" onclick="closeRestore()">×</button></h2>
+  <div class="wiz" style="width:640px">
+    <h2>Восстановление<button type="button" onclick="closeRestore()">×</button></h2>
     <div class="inner">
-      <div class="hint">Будет восстановлена информационная база целиком, вместе с данными. Текущие данные этой базы будут заменены. Перед восстановлением завершите работу пользователей в базе.</div>
-      <div class="tree" style="margin-top:10px"><div class="tree-body" id="rVerList"></div></div>
-      <div id="rMsg" class="hint"></div>
+      <div class="step on" id="r1">
+        <div class="hint" id="rHint">Выберите копию. Её можно загрузить в другую базу, на другой сервер и другой платформой.</div>
+        <div class="tree" style="margin-top:10px"><div class="tree-body" id="rVerList"></div></div>
+      </div>
+      <div class="step" id="r2">
+        <label>Платформа</label><select id="r_plat"></select>
+        <div id="rServer">
+          <label>Сервер</label><input id="r_host">
+          <label>Порт информационной базы</label><input id="r_port" value="1541">
+          <label>Имя базы</label><input id="r_base">
+        </div>
+        <div id="rFile" style="display:none">
+          <label>Папка файловой базы</label><input id="r_path" placeholder="/volume1/bases/buh">
+        </div>
+        <label>Пользователь базы</label><input id="r_user">
+        <label>Пароль базы</label><input id="r_pass" type="password" placeholder="из задания">
+        <div id="rMsg" class="hint"></div>
+      </div>
     </div>
     <div class="actions">
-      <button class="btn sec" type="button" onclick="closeRestore()">Закрыть</button>
-      <button class="btn" type="button" onclick="doRestore()">Восстановить</button>
+      <button class="btn sec" type="button" onclick="rPrev()">Назад</button>
+      <button class="btn" type="button" id="rNext" onclick="rNext()">Далее</button>
     </div>
   </div>
 </div>
@@ -389,14 +407,14 @@ function showTask(id){
   const where = t.ib_kind==="file" ? (t.file_path||"—") : (t.server||"—");
   document.getElementById("main").innerHTML =
     '<div class="banner"><div class="badge">1C</div><div style="flex:1"><b>'+esc(t.name)+'</b>'+
-    '<div class="hint">Сохраняется информационная база целиком, вместе с данными.</div>'+
+    '<div class="hint">'+(t.object==="config" ? "Сохраняется только конфигурация, без данных." : "Сохраняется информационная база целиком, вместе с данными.")+'</div>'+
     '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">'+
     '<button class="btn" onclick="runNow(\''+esc(t.id)+'\')">Резервировать сейчас</button>'+
     '<button class="btn sec" onclick="editTask()">Изменить</button>'+
     '<button class="btn sec" onclick="openRestore()">Восстановить</button>'+
     '<button class="btn sec" onclick="deleteTask()">Удалить</button></div>'+
     '<div class="prog" id="prog" style="display:none"><div class="prog-top"><span id="progMsg">Ожидание</span><b id="progPct">0%</b></div><div class="prog-track"><div class="prog-bar" id="progBar"></div></div></div></div></div>'+
-    '<div class="grid"><div class="card"><h3>База</h3><div class="pad kv"><div>Платформа</div><div>'+esc(platLabel(t.platform_id))+'</div><div>База</div><div>'+esc(where)+'</div><div>Пользователь</div><div>'+esc(t.user||"—")+'</div></div></div>'+
+    '<div class="grid"><div class="card"><h3>'+(t.object==="config"?"Конфигурация":"База")+'</h3><div class="pad kv"><div>Платформа</div><div>'+esc(platLabel(t.platform_id))+'</div><div>'+(t.object==="config"?"Конфигурация":"База")+'</div><div>'+esc(where)+'</div><div>Пользователь</div><div>'+esc(t.user||"—")+'</div></div></div>'+
     '<div class="card"><h3>Куда</h3><div class="pad kv"><div>Папка</div><div>'+esc(t.nas_dir||"—")+'</div><div>Расписание</div><div>'+esc(schedText(t))+'</div><div>Ротация</div><div>'+esc(rotText(t))+'</div></div></div></div>'+
     '<pre class="log" id="log">Загрузка журнала…</pre>';
   api("/api/logs?id="+encodeURIComponent(id)).then(d => { const n=document.getElementById("log"); if(n) n.textContent = d.logs || "Журнал этого задания пуст."; }).catch(()=>{});
@@ -520,6 +538,7 @@ function openWiz(src){
   document.getElementById("w_nas").value = src ? (src.nas_dir||"") : "";
   document.getElementById("nasChosen").textContent = src && src.nas_dir ? src.nas_dir : "не выбрано";
   document.querySelector('input[name=kind][value="'+(src && src.ib_kind==="file" ? "file" : "server")+'"]').checked = true;
+  document.querySelector('input[name=object][value="'+(src && src.object==="config" ? "config" : "base")+'"]').checked = true;
   toggleKind();
   document.getElementById("schedOn").checked = !src || src.sched_on!==false;
   document.getElementById("w_hour").value = String(src ? (src.hour??2) : 2);
@@ -556,6 +575,13 @@ function showStep(){
   document.getElementById("wizTitle").textContent = "Шаг " + step + " из " + WIZ.length + ". " + WIZ[step-1];
   document.getElementById("wizRail").innerHTML = WIZ.map((title,i) => '<button type="button" class="'+(i+1===step?"on":"")+'" onclick="goStep('+(i+1)+')">'+(i+1)+". "+title+"</button>").join("");
   document.getElementById("wizNext").textContent = step===5 ? "Готово" : "Далее";
+  const hint = document.getElementById("nasHint");
+  if (hint) {
+    const config = (document.querySelector('input[name=object]:checked') || {}).value === "config";
+    hint.textContent = config
+      ? "Сюда сохраняется файл .cf — только конфигурация, без данных. Рядом пакет сам пишет файл задания."
+      : "Сюда сохраняется файл .dt — информационная база целиком, вместе с данными. Рядом пакет сам пишет файл задания.";
+  }
 }
 function goStep(n){
   if (n >= 1 && n < step) { step = n; showStep(); }
@@ -774,6 +800,7 @@ async function saveTask(){
     file_path: kind==="file" ? ib.path : "",
     user: document.getElementById("w_user").value,
     pass: document.getElementById("w_pass").value || (editing ? "********" : ""),
+    object: (document.querySelector('input[name=object]:checked') || {}).value || "base",
     nas_dir: nas,
     file_prefix: prev && prev.file_prefix || "",
     sched_on: document.getElementById("schedOn").checked,
@@ -971,35 +998,77 @@ async function deletePlat(id){
   document.getElementById("platMsg").textContent = d.msg || "";
 }
 let restoreCf = "";
+let rstep = 1;
+function showRestore(){
+  document.getElementById("r1").classList.toggle("on", rstep===1);
+  document.getElementById("r2").classList.toggle("on", rstep===2);
+  document.getElementById("rNext").textContent = rstep===2 ? "Восстановить" : "Далее";
+}
+function rPrev(){ if (rstep>1) { rstep--; showRestore(); } else closeRestore(); }
+function rNext(){ if (rstep===1) { if (!pickedRestore()) { document.getElementById("rMsg").textContent = "Выберите копию."; return; } rstep = 2; showRestore(); return; } doRestore(); }
+function pickedRestore(){ return restoreCf || (document.querySelector('input[name=rver]:checked')||{}).value || ""; }
 async function openRestore(){
   const t = tasks.find(x => x.id===selected);
   if (!t) { notice("Сначала выберите задание."); return; }
   restoreCf = "";
-  document.getElementById("rMsg").textContent = "";
+  rstep = 1;
+  const msg = document.getElementById("rMsg");
+  msg.className = "hint";
+  msg.textContent = t.object==="config" ? "Конфигурация загрузится в выбранную базу. Сама база на том сервере уже должна существовать." : "Данные выбранной базы будут заменены копией.";
+  document.getElementById("rHint").textContent = t.object==="config"
+    ? "Выберите файл конфигурации. Его можно загрузить на другой сервер и другой платформой."
+    : "Выберите копию базы. Её можно загрузить на другой сервер и другой платформой.";
+  const plat = document.getElementById("r_plat");
+  plat.innerHTML = (platforms||[]).map(p => '<option value="'+esc(p.id)+'">'+esc(p.label||p.id)+'</option>').join("");
+  plat.value = t.platform_id || "";
+  const file = t.ib_kind==="file";
+  document.getElementById("rServer").style.display = file ? "none" : "block";
+  document.getElementById("rFile").style.display = file ? "block" : "none";
+  document.getElementById("r_host").value = t.server_host || "";
+  document.getElementById("r_port").value = t.server_port || "1541";
+  document.getElementById("r_base").value = t.ib_name || "";
+  document.getElementById("r_path").value = t.file_path || "";
+  document.getElementById("r_user").value = t.user || "";
+  document.getElementById("r_pass").value = "";
   const box = document.getElementById("rVerList");
   box.innerHTML = "Загрузка…";
+  showRestore();
   document.getElementById("rmask").classList.add("on");
   try {
     const d = await api("/api/versions?dir="+encodeURIComponent(t.nas_dir||"")+"&prefix="+encodeURIComponent(t.file_prefix||""));
-    const rows = d.versions || [];
-    if (!rows.length) { box.innerHTML = '<div class="hint" style="padding:10px">Копий базы ещё нет.</div>'; return; }
+    const want = t.object==="config" ? ".cf" : ".dt";
+    const rows = (d.versions || []).filter(v => String(v.path||"").toLowerCase().endsWith(want));
+    if (!rows.length) { box.innerHTML = '<div class="hint" style="padding:10px">Копий ещё нет.</div>'; return; }
     box.innerHTML = rows.map(v => '<label class="frow"><input type="radio" name="rver" value="'+esc(v.path)+'" onchange="restoreCf=this.value"> '+esc(v.label)+'</label>').join("");
   } catch(e) { box.innerHTML = '<div class="err" style="padding:10px">'+esc(e.message)+'</div>'; }
 }
 function closeRestore(){ document.getElementById("rmask").classList.remove("on"); }
 async function doRestore(){
   const t = tasks.find(x => x.id===selected);
-  const picked = restoreCf || (document.querySelector('input[name=rver]:checked')||{}).value;
-  if (!picked) { document.getElementById("rMsg").textContent = "Выберите дату копии."; return; }
-  if (!confirm("Восстановить эту копию? Текущая база, включая данные, будет заменена.")) return;
+  const picked = pickedRestore();
+  if (!picked) { document.getElementById("rMsg").textContent = "Выберите копию."; rstep = 1; showRestore(); return; }
+  const file = t.ib_kind==="file";
+  const host = document.getElementById("r_host").value.trim();
+  const port = (document.getElementById("r_port").value || "1541").trim();
+  const base = document.getElementById("r_base").value.trim();
+  const path = document.getElementById("r_path").value.trim();
+  if (!document.getElementById("r_plat").value) { document.getElementById("rMsg").className="err"; document.getElementById("rMsg").textContent = "Выберите платформу."; return; }
+  if (file && !path.startsWith("/volume")) { document.getElementById("rMsg").className="err"; document.getElementById("rMsg").textContent = "Укажите папку файловой базы."; return; }
+  if (!file && (!host || !base)) { document.getElementById("rMsg").className="err"; document.getElementById("rMsg").textContent = "Укажите сервер и имя базы."; return; }
   try {
     const d = await api("/api/restore", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
-      task_id: t.id, name: t.name, platform_id: t.platform_id, ib_kind: t.ib_kind,
-      server: t.server, file_path: t.file_path, user: t.user, pass: "********", cf: picked
+      task_id: t.id, name: t.name, platform_id: document.getElementById("r_plat").value,
+      ib_kind: t.ib_kind, object: t.object || "base",
+      server_host: file ? "" : host, server_port: port, ib_name: file ? "" : base,
+      server: file ? "" : (port && port!=="1541" ? host+":"+port+"\\"+base : host+"\\"+base),
+      file_path: file ? path : "",
+      user: document.getElementById("r_user").value, pass: document.getElementById("r_pass").value || "********",
+      cluster_user: t.cluster_user || "", cluster_pass: "********", cluster_port: t.cluster_port || "1540",
+      cf: picked
     })});
     if (!d.ok) { document.getElementById("rMsg").className="err"; document.getElementById("rMsg").textContent = d.msg || "Не запущено."; return; }
     closeRestore();
-    notice(d.msg || "Загрузка запущена.");
+    notice(d.msg || "Восстановление запущено.");
     refreshProgress();
   } catch(e) { document.getElementById("rMsg").textContent = e.message; }
 }

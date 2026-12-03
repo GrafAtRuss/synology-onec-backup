@@ -348,3 +348,90 @@ def allows_task_list(new_tasks, old_tasks):
     if len(new_tasks) > 1 and len(new_tasks) > len(old_tasks):
         return False, "Без активации можно создать только одно задание. Откройте «Лицензия» и введите ключ."
     return True, ""
+
+
+def _aes_key(key):
+    if isinstance(key, (bytes, bytearray)) and len(key) == 32:
+        return bytes(key)
+    return hashlib.sha256(str(key).encode("utf-8")).digest()
+
+
+def aes_seal(text, key):
+    raw_key = _aes_key(key)
+    nonce = os.urandom(12)
+    data = str(text).encode("utf-8")
+    lib = _crypto()
+    lib.EVP_aes_256_gcm.restype = ctypes.c_void_p
+    lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int]
+    lib.EVP_EncryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    lib.EVP_CIPHER_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    ctx = lib.EVP_CIPHER_CTX_new()
+    try:
+        if lib.EVP_EncryptInit_ex(ctx, lib.EVP_aes_256_gcm(), None, None, None) != 1:
+            raise RuntimeError("шифр")
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, 0x9, 12, None) != 1:
+            raise RuntimeError("шифр")
+        if lib.EVP_EncryptInit_ex(ctx, None, None, raw_key, nonce) != 1:
+            raise RuntimeError("шифр")
+        out = ctypes.create_string_buffer(len(data) + 32)
+        n = ctypes.c_int()
+        if lib.EVP_EncryptUpdate(ctx, out, ctypes.byref(n), data, len(data)) != 1:
+            raise RuntimeError("шифр")
+        total = n.value
+        n2 = ctypes.c_int()
+        tail = ctypes.cast(ctypes.addressof(out) + total, ctypes.c_char_p)
+        if lib.EVP_EncryptFinal_ex(ctx, tail, ctypes.byref(n2)) != 1:
+            raise RuntimeError("шифр")
+        total += n2.value
+        tag = ctypes.create_string_buffer(16)
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, 0x10, 16, tag) != 1:
+            raise RuntimeError("шифр")
+        cipher = out.raw[:total]
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+    return base64.b64encode(nonce + tag.raw + cipher).decode("ascii")
+
+
+def aes_open(token, key):
+    try:
+        raw = base64.b64decode(str(token).encode("ascii"))
+    except Exception:
+        return None
+    if len(raw) < 29:
+        return None
+    nonce, tag, cipher = raw[:12], raw[12:28], raw[28:]
+    raw_key = _aes_key(key)
+    lib = _crypto()
+    lib.EVP_aes_256_gcm.restype = ctypes.c_void_p
+    lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_DecryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.EVP_DecryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int]
+    lib.EVP_DecryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    lib.EVP_CIPHER_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    ctx = lib.EVP_CIPHER_CTX_new()
+    try:
+        if lib.EVP_DecryptInit_ex(ctx, lib.EVP_aes_256_gcm(), None, None, None) != 1:
+            return None
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, 0x9, 12, None) != 1:
+            return None
+        if lib.EVP_DecryptInit_ex(ctx, None, None, raw_key, nonce) != 1:
+            return None
+        out = ctypes.create_string_buffer(len(cipher) + 32)
+        n = ctypes.c_int()
+        if lib.EVP_DecryptUpdate(ctx, out, ctypes.byref(n), cipher, len(cipher)) != 1:
+            return None
+        total = n.value
+        tag_buf = ctypes.create_string_buffer(tag, 16)
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, 0x11, 16, tag_buf) != 1:
+            return None
+        n2 = ctypes.c_int()
+        tail = ctypes.cast(ctypes.addressof(out) + total, ctypes.c_char_p)
+        if lib.EVP_DecryptFinal_ex(ctx, tail, ctypes.byref(n2)) != 1:
+            return None
+        return out.raw[:total + n2.value].decode("utf-8")
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)

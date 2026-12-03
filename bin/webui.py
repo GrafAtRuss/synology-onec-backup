@@ -135,11 +135,13 @@ def task_by_id(task_id):
 def fill_secret(data, field):
     val = data.get(field) or ""
     if val and val != "********":
+        if str(val).startswith("enc1."):
+            return jobs.open_task({field: val}).get(field) or ""
         return val
     src = task_by_id(data.get("task_id"))
     if src and src.get(field):
-        return src.get(field)
-    return val
+        return jobs.open_task(src).get(field) or ""
+    return "" if val == "********" else val
 
 
 def browse(path):
@@ -195,7 +197,7 @@ def list_versions(directory, prefix):
     if not directory.startswith("/volume") or not os.path.isdir(directory):
         return {"versions": [], "error": "Папка задания недоступна"}
     safe = re.sub(r"[^A-Za-z0-9_-]", "", prefix or "")
-    rx = re.compile(r"^" + re.escape(safe) + r"_(\d{8})_(\d{6})\.dt$")
+    rx = re.compile(r"^" + re.escape(safe) + r"_(\d{8})_(\d{6})\.(dt|cf)$")
     versions = []
     try:
         names = os.listdir(directory)
@@ -209,7 +211,8 @@ def list_versions(directory, prefix):
         if not os.path.isfile(full):
             continue
         ymd, hms = match.group(1), match.group(2)
-        label = "%s.%s.%s %s:%s" % (ymd[6:8], ymd[4:6], ymd[0:4], hms[0:2], hms[2:4])
+        kind = "конфигурация" if match.group(3) == "cf" else "база"
+        label = "%s.%s.%s %s:%s, %s" % (ymd[6:8], ymd[4:6], ymd[0:4], hms[0:2], hms[2:4], kind)
         versions.append({"path": full, "label": label, "size": os.path.getsize(full), "stamp": ymd + hms})
     versions.sort(key=lambda item: item["stamp"], reverse=True)
     return {"versions": versions}
@@ -400,8 +403,9 @@ def scheduler_loop():
 
 def masked(task):
     copy = dict(task)
-    if copy.get("pass"):
-        copy["pass"] = "********"
+    for field in ("pass", "cluster_pass", "smb_pass"):
+        if copy.get(field):
+            copy[field] = "********"
     return copy
 
 
@@ -409,7 +413,7 @@ def import_tasks(data):
     folder = os.path.realpath((data or {}).get("dir") or "")
     found = jobs.read_books(folder)
     if not found:
-        return {"ok": False, "msg": "В этой папке нет файла задания. Он создаётся сам рядом с копиями .dt, когда задание сохранено."}
+        return {"ok": False, "msg": "В этой папке нет файла задания. Он создаётся сам рядом с копиями .dt или .cf, когда задание сохранено."}
     prev = read_tasks()
     by_key = {}
     for task in prev:
@@ -418,8 +422,11 @@ def import_tasks(data):
     added = []
     replaced = []
     ready = 0
+    locked = False
     for book in found:
-        item = dict(book.get("task") or {})
+        raw = dict(book.get("task") or {})
+        item = jobs.open_task(raw)
+        item["_secrets_ok"] = jobs.secrets_opened(raw, item)
         if not item.get("nas_dir") or not item.get("platform_id"):
             return {"ok": False, "msg": "В файле задания нет платформы или папки назначения. Сначала загрузите ту же платформу 1С."}
         item["nas_dir"] = folder
@@ -457,8 +464,15 @@ def import_tasks(data):
     allowed, why = lic.allows_task_list(merged, prev)
     if not allowed:
         return {"ok": False, "msg": why}
+    skip_book = set()
+    for task in replaced + added:
+        if task.pop("_secrets_ok", True) is False:
+            locked = True
+            skip_book.add(id(task))
     write_tasks(merged)
     for task in replaced + added:
+        if id(task) in skip_book:
+            continue
         try:
             jobs.write_task_book(task)
         except Exception:
@@ -468,6 +482,8 @@ def import_tasks(data):
         msg = "Задание «%s» подключено. Готовых копий в папке: %s. Их можно восстанавливать сразу." % (touched[0].get("name"), ready)
     else:
         msg = "Подключено заданий: %s. Готовых копий: %s." % (len(touched), ready)
+    if locked:
+        msg += " Логины и пароли из файла на этом NAS не открылись — введите их в задании заново."
     return {"ok": True, "msg": msg, "id": touched[0].get("id"), "count": len(touched), "archives": ready}
 
 
@@ -753,6 +769,10 @@ class H(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/tasks":
             heal_stuck()
+            try:
+                jobs.prepare_store()
+            except Exception:
+                pass
             self._send(200, {"tasks": [masked(task) for task in read_tasks()], "platforms": plats.list_public()})
             return
         if path == "/api/platforms":
@@ -872,8 +892,8 @@ class H(BaseHTTPRequestHandler):
             return
         if path == "/api/restore":
             src = os.path.realpath(data.get("cf") or data.get("dt") or "")
-            if not src.startswith("/volume") or not src.lower().endswith(".dt") or not os.path.isfile(src):
-                self._send(200, {"ok": False, "msg": "Выберите копию базы"})
+            if not src.startswith("/volume") or not (src.lower().endswith(".dt") or src.lower().endswith(".cf")) or not os.path.isfile(src):
+                self._send(200, {"ok": False, "msg": "Выберите копию .dt или .cf"})
                 return
             data["pass"] = fill_secret(data, "pass")
             data["cf"] = src
