@@ -483,7 +483,7 @@ def import_tasks(data):
     else:
         msg = "Подключено заданий: %s. Готовых копий: %s." % (len(touched), ready)
     if locked:
-        msg += " Логины и пароли из файла на этом NAS не открылись — введите их в задании заново."
+        msg += " Логины и пароли в файле задания не прочитались."
     return {"ok": True, "msg": msg, "id": touched[0].get("id"), "count": len(touched), "archives": ready}
 
 

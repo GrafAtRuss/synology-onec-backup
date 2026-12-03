@@ -3,6 +3,7 @@ import datetime
 import binascii
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -1597,36 +1598,30 @@ def _task_from_disk(task):
 
 _SECRET = ("user", "pass", "cluster_user", "cluster_pass", "smb_user", "smb_pass")
 _prepared = False
+# Один ключ во всех копиях пакета: файл не читается блокнотом, но открывается на любом NAS.
+_BOOK_SECRET = b"ip-ermakov.onec-task-book.v1"
 
 
 def book_key():
+    return hashlib.sha256(_BOOK_SECRET).digest()
+
+
+def _key_candidates():
+    keys = [book_key()]
     path = os.path.join(VAR, "book.key")
     try:
         if os.path.isfile(path) and os.path.getsize(path) >= 32:
-            return open(path, "rb").read()[:32]
+            local = open(path, "rb").read()[:32]
+            if local not in keys:
+                keys.append(local)
     except OSError:
         pass
-    key = os.urandom(32)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            os.write(fd, key)
-        finally:
-            os.close(fd)
-        return key
-    except OSError:
-        try:
-            if os.path.isfile(path) and os.path.getsize(path) >= 32:
-                return open(path, "rb").read()[:32]
-        except OSError:
-            pass
-    return key
+    return keys
 
 
 def seal_task(task):
     out = dict(task or {})
-    key = None
+    key = book_key()
     for name in _SECRET:
         value = out.get(name)
         if value in (None, "", "********"):
@@ -1634,8 +1629,6 @@ def seal_task(task):
         text = str(value)
         if text.startswith("enc1."):
             continue
-        if key is None:
-            key = book_key()
         try:
             out[name] = "enc1." + lic.aes_seal(text, key)
         except Exception:
@@ -1645,17 +1638,22 @@ def seal_task(task):
 
 def open_task(task):
     out = dict(task or {})
-    key = None
+    keys = None
     for name in _SECRET:
         value = str(out.get(name) or "")
         if not value.startswith("enc1."):
             continue
-        if key is None:
-            key = book_key()
-        try:
-            plain = lic.aes_open(value[5:], key)
-        except Exception:
-            plain = None
+        if keys is None:
+            keys = _key_candidates()
+        plain = None
+        token = value[5:]
+        for key in keys:
+            try:
+                plain = lic.aes_open(token, key)
+            except Exception:
+                plain = None
+            if plain is not None:
+                break
         out[name] = plain if plain is not None else ""
     return out
 
