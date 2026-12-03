@@ -376,9 +376,9 @@ def _param_text(value, always_quote=False):
     return text
 
 
-def _write_designer_file(lines):
+def _write_designer_file(lines, bom=False):
     path = os.path.join(_param_dir(), "designer-%s-%s.par" % (os.getpid(), binascii.hexlify(os.urandom(8)).decode()))
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+    with open(path, "w", encoding="utf-8-sig" if bom else "utf-8", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
     try:
         os.chmod(path, 0o600)
@@ -453,49 +453,6 @@ def _designer_tail(extra):
     return args
 
 
-def iter_designer_cmds(task, binary, extra):
-    user = (task.get("user") or "").strip()
-    password = _ib_password(task)
-    base = _designer_base(task, binary)
-    tail = _designer_tail(extra)
-    quoted = _quote_1c(password) if password != "" else ""
-    # Password stays out of the command line: # there is a comment.
-    cmd = list(base)
-    if user:
-        cmd.append("/N" + user)
-    cmd.extend(tail)
-    if quoted:
-        cmd.append("@" + _write_designer_file(["/P" + quoted]))
-    yield cmd
-    # Same password, but the documented /@ file and the name only inside it.
-    lines = []
-    if user:
-        lines.append("/N" + user)
-    if quoted:
-        lines.append("/P" + quoted)
-    cmd = list(base)
-    cmd.extend(tail)
-    if lines:
-        cmd.append("/@" + _write_designer_file(lines))
-    yield cmd
-    # Quoted password on the command line, after the dump keys.
-    cmd = list(base)
-    if user:
-        cmd.append("/N" + user)
-    cmd.extend(tail)
-    if quoted:
-        cmd.append("/P" + quoted)
-    yield cmd
-    # Unquoted password in the file, in case quotes became part of the password.
-    cmd = list(base)
-    if user:
-        cmd.append("/N" + user)
-    cmd.extend(tail)
-    if password != "":
-        cmd.append("@" + _write_designer_file(["/P" + password]))
-    yield cmd
-
-
 def _login_rejected(text):
     low = (text or "").lower()
     return (
@@ -516,6 +473,62 @@ def _dump_output(extra):
     return ""
 
 
+def _batch_lines(task, extra, quote):
+    lines = []
+    kind = task.get("ib_kind") or "server"
+    if kind == "file":
+        lines.append("/F" + _param_text(task.get("file_path") or "", True))
+    else:
+        lines.append("/S" + _param_text(server_ref(task), True))
+    user = (task.get("user") or "").strip()
+    password = _ib_password(task)
+    if user:
+        lines.append("/N" + (_quote_1c(user) if quote else user))
+    if password != "":
+        lines.append("/P" + (_quote_1c(password) if quote else password))
+    lines.extend(["/DisableStartupDialogs", "/DisableStartupMessages", "/AppAutoCheckVersion-", "/WA-"])
+    glued = {"/DumpIB", "/RestoreIB", "/DumpDBCfg", "/DumpCfg", "/LoadCfg", "/Out"}
+    items = [str(item) for item in extra]
+    index = 0
+    while index < len(items):
+        item = items[index]
+        if item in glued and index + 1 < len(items):
+            lines.append(item + _param_text(items[index + 1], True))
+            index += 2
+            continue
+        lines.append(item)
+        index += 1
+    return lines
+
+
+def iter_designer_cmds(task, binary, extra):
+    quoted = _batch_lines(task, extra, True)
+    plain = _batch_lines(task, extra, False)
+    # Documented form: /@file, one parameter per line, password quoted so # is not a comment.
+    yield [binary, "DESIGNER", "/@" + _write_designer_file(quoted, True)]
+    yield [binary, "/@" + _write_designer_file(["DESIGNER"] + quoted, True)]
+    yield [binary, "DESIGNER", "/@" + _write_designer_file(plain, True)]
+    yield [binary, "DESIGNER", "@" + _write_designer_file(quoted, False)]
+
+
+def _retryable_designer(code, text):
+    if code in (125,):
+        return True
+    if _login_rejected(text):
+        return True
+    low = (text or "").lower()
+    if "parsing" in low or "разбора параметра" in low or "неизвестный параметр" in low or "unknown parameter" in low:
+        return True
+    return not (text or "").strip() and code != 0
+
+
+def _brief_1c(text):
+    raw = _drop_locale_noise(text or "")
+    raw = re.sub(r"(/P)\S*", r"\1***", raw)
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    return (lines[-1] if lines else "нет ответа")[:180]
+
+
 def open_designer(task, binary, extra, out_path, timeout, on_tick=None, task_id=""):
     last_code, last_text = 1, ""
     dump = _dump_output(extra)
@@ -527,10 +540,16 @@ def open_designer(task, binary, extra, out_path, timeout, on_tick=None, task_id=
                         os.remove(path)
                     except OSError:
                         pass
-        code, text = run_designer(cmd, binary, out_path, timeout, on_tick, task_id)
+            log("Повторный вход в конфигуратор")
+        code, text = run_designer(cmd, binary, out_path, timeout, on_tick, task_id, dump)
         last_code, last_text = code, text
-        if code == 0 or not _login_rejected(text):
+        ready = (not dump) or (os.path.isfile(dump) and os.path.getsize(dump) >= 64)
+        if code == 0 and ready:
             return code, text
+        if _retryable_designer(code, text):
+            log("Конфигуратор не вошёл: %s" % _brief_1c(text))
+            continue
+        return code, text
     return last_code, last_text
 
 
@@ -538,19 +557,19 @@ def designer_cmd(task, binary, extra):
     return next(iter_designer_cmds(task, binary, extra))
 
 
-def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id=""):
+def run_designer(cmd, binary, out_path, timeout, on_tick=None, task_id="", progress_path=""):
     started = time.time()
     try:
         host = _server_from_cmd(cmd)
         ip = _ipv4_of(host)
-        code, text = _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, None, ip)
+        code, text = _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, None, ip, progress_path)
         if code == 0 or time.time() - started > 120:
             return code, text
         names = _unresolved(text, host)
         if not ip or not names:
             return code, text
         log("Имя %s без записи в DNS, платформа идёт на адрес %s" % (names[0], ip))
-        return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names}, ip)
+        return _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, {name: ip for name in names}, ip, progress_path)
     finally:
         for path in _param_paths(cmd):
             try:
@@ -649,7 +668,25 @@ def _stop_group(proc):
             pass
 
 
-def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, fallback=""):
+def _talking(pid):
+    try:
+        raw = open("/proc/%s/net/tcp" % pid, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return False
+    for line in raw.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4 or parts[3] != "01":
+            continue
+        remote = parts[2]
+        if ":" not in remote:
+            continue
+        ip_hex = remote.split(":", 1)[0]
+        if ip_hex not in ("00000000", "0100007F"):
+            return True
+    return False
+
+
+def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, fallback="", progress_path=""):
     try:
         os.remove(out_path)
     except OSError:
@@ -667,6 +704,7 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
             argv, cwd=os.path.dirname(binary), env=env,
             stdout=err_handle, stderr=subprocess.STDOUT, start_new_session=True)
         started = time.time()
+        quiet = 0
         while True:
             code = proc.poll()
             if on_tick:
@@ -674,6 +712,16 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
             if code is not None:
                 err_handle.flush()
                 return code, combined_text(out_path, err_path)
+            out_size = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
+            prog_size = os.path.getsize(progress_path) if progress_path and os.path.isfile(progress_path) else 0
+            if out_size or prog_size or _talking(proc.pid):
+                quiet = 0
+            else:
+                quiet += 2
+            if quiet >= 90:
+                _stop_group(proc)
+                err_handle.flush()
+                return 125, combined_text(out_path, err_path) or "Конфигуратор не начал выгрузку"
             if time.time() - started > timeout:
                 _stop_group(proc)
                 err_handle.flush()
@@ -737,6 +785,8 @@ def human_1c(text, code):
         if names:
             return "Сервер 1С представляется именем %s, а такой записи в DNS нет." % names[0]
         return "Не удалось разрешить имя сервера 1С. Укажите его IP-адрес."
+    if code == 125:
+        return "Конфигуратор не начал выгрузку базы. Повторите запуск."
     if code == 124:
         return "База не ответила за отведённое время."
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
