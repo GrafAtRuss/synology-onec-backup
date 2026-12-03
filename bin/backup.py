@@ -810,7 +810,7 @@ def rotate(task, folder):
     files = []
     for name in os.listdir(folder):
         path = os.path.join(folder, name)
-        if name.startswith(prefix) and (name.endswith(".dt") or name.endswith(".cf")) and os.path.isfile(path):
+        if name.startswith(prefix) and _is_copy(name) and os.path.isfile(path):
             files.append(path)
     files.sort(key=lambda item: os.path.getmtime(item), reverse=True)
     mode = task.get("rot_mode")
@@ -1518,8 +1518,79 @@ def backup_task(task):
             log(raw[-1200:])
         raise RuntimeError(human_1c(text, code) if text or code else ("Платформа 1С не смогла выгрузить конфигурацию" if config else "Платформа 1С не смогла выгрузить базу"))
     log("Копия сохранена: %s" % dest)
+    set_status(running=True, task_id=task.get("id"), percent=94, phase="archive", message="Архивация копии")
+    dest = archive_file(dest, task.get("id"))
     rotate(task, folder)
-    set_status(running=False, task_id=task.get("id"), percent=100, phase="done", message="Конфигурация сохранена" if config else "База сохранена вместе с данными")
+    set_status(running=False, task_id=task.get("id"), percent=100, phase="done", message="Конфигурация сохранена в архиве" if config else "База сохранена в архиве")
+
+
+def _amount(size):
+    if size >= 1024 ** 3:
+        return "%.1f ГБ" % (size / float(1024 ** 3))
+    if size >= 1024 ** 2:
+        return "%d МБ" % (size // (1024 ** 2))
+    if size >= 1024:
+        return "%d КБ" % (size // 1024)
+    return "0"
+
+
+def archive_file(dest, task_id=""):
+    import gzip
+    gz = dest + ".gz"
+    log("Архивация %s" % os.path.basename(dest))
+    total = os.path.getsize(dest) if os.path.isfile(dest) else 0
+    read = 0
+    noted = 0
+    with open(dest, "rb") as src, gzip.open(gz, "wb", compresslevel=6) as out:
+        while True:
+            chunk = src.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            read += len(chunk)
+            if read - noted >= 64 * 1024 * 1024:
+                noted = read
+                message = "Архивация: %s из %s" % (_amount(read), _amount(total))
+                set_status(running=True, task_id=task_id, percent=94, phase="archive", message=message)
+                log(message)
+    if not os.path.isfile(gz) or os.path.getsize(gz) < 32:
+        try:
+            os.remove(gz)
+        except OSError:
+            pass
+        raise RuntimeError("Не удалось заархивировать копию")
+    os.remove(dest)
+    log("Архив на NAS: %s" % os.path.basename(gz))
+    return gz
+
+
+def unpack_gz(path):
+    import gzip
+    low = str(path).lower()
+    if not (low.endswith(".dt.gz") or low.endswith(".cf.gz")):
+        return path, False
+    inner = ".cf" if low.endswith(".cf.gz") else ".dt"
+    folder = os.path.join(VAR, "tmp")
+    os.makedirs(folder, exist_ok=True)
+    raw = os.path.join(folder, "restore-%s%s" % (os.getpid(), inner))
+    with gzip.open(path, "rb") as src, open(raw, "wb") as out:
+        while True:
+            chunk = src.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+    if not os.path.isfile(raw) or os.path.getsize(raw) < 64:
+        try:
+            os.remove(raw)
+        except OSError:
+            pass
+        raise RuntimeError("Архив пуст или повреждён")
+    return raw, True
+
+
+def _is_copy(name):
+    low = str(name).lower()
+    return low.endswith(".dt") or low.endswith(".dt.gz") or low.endswith(".cf") or low.endswith(".cf.gz")
 
 
 def restore_job(job):
@@ -1529,26 +1600,40 @@ def restore_job(job):
     binary = require_platform(job)
     src = os.path.realpath(job.get("cf") or job.get("dt") or "")
     low = src.lower()
-    if not src.startswith("/volume") or not (low.endswith(".dt") or low.endswith(".cf")) or not os.path.isfile(src):
-        raise RuntimeError("Выберите копию .dt или .cf на томе NAS")
-    config = low.endswith(".cf")
+    config = low.endswith(".cf") or low.endswith(".cf.gz")
+    if not src.startswith("/volume") or not _is_copy(os.path.basename(src)) or not os.path.isfile(src):
+        raise RuntimeError("Выберите архив .dt.gz или .cf.gz на томе NAS")
     out_path = os.path.join(VAR, "restore-%s.out" % re.sub(r"[^A-Za-z0-9_-]", "_", str(task_id or "x")))
     name = job.get("name") or ("конфигурация" if config else "база")
     where = job.get("ib_name") or job.get("server") or job.get("file_path") or name
     set_status(running=True, task_id=task_id, percent=10, phase="restore", message="Восстановление в «%s»" % where)
     log("Восстановление %s из %s в %s" % ("конфигурации" if config else "базы", os.path.basename(src), where))
+    unpacked = ""
+    try:
+        load = src
+        if low.endswith(".dt.gz") or low.endswith(".cf.gz"):
+            set_status(running=True, task_id=task_id, percent=20, phase="restore", message="Распаковка архива")
+            log("Распаковка %s" % os.path.basename(src))
+            load, _temp = unpack_gz(src)
+            unpacked = load
 
-    def tick(_text):
-        set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Восстановление в «%s»" % where)
+        def tick(_text):
+            set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Восстановление в «%s»" % where)
 
-    extra = ["/LoadCfg", src, "/UpdateDBCfg", "/Out", out_path] if config else ["/RestoreIB", src, "/Out", out_path]
-    code, text = open_designer(job, binary, extra, out_path, 14400, tick, task_id)
-    if code != 0:
-        raise RuntimeError(human_1c(text, code))
-    log("Восстановление завершено")
-    notify("«%s» восстановлено в %s" % (name, where))
-    set_status(running=False, task_id=task_id, percent=100, phase="done", message="Восстановление завершено")
-    update_task_result(task_id, "ok", "Восстановление завершено")
+        extra = ["/LoadCfg", load, "/UpdateDBCfg", "/Out", out_path] if config else ["/RestoreIB", load, "/Out", out_path]
+        code, text = open_designer(job, binary, extra, out_path, 14400, tick, task_id)
+        if code != 0:
+            raise RuntimeError(human_1c(text, code))
+        log("Восстановление завершено")
+        notify("«%s» восстановлено в %s" % (name, where))
+        set_status(running=False, task_id=task_id, percent=100, phase="done", message="Восстановление завершено")
+        update_task_result(task_id, "ok", "Восстановление завершено")
+    finally:
+        if unpacked:
+            try:
+                os.remove(unpacked)
+            except OSError:
+                pass
 
 
 def book_name(task):
@@ -1566,12 +1651,12 @@ def collect_archives(folder, task):
     except OSError:
         return rows
     for name in names:
-        if not (name.startswith(prefix) and (name.endswith(".dt") or name.endswith(".cf"))):
+        if not (name.startswith(prefix) and _is_copy(name)):
             continue
         path = os.path.join(folder, name)
         if not os.path.isfile(path):
             continue
-        found = re.search(r"_(\d{8})_(\d{6})\.(dt|cf)$", name)
+        found = re.search(r"_(\d{8})_(\d{6})\.(dt|cf)(?:\.gz)?$", name)
         stamp = ""
         label = name
         if found:

@@ -197,7 +197,7 @@ def list_versions(directory, prefix):
     if not directory.startswith("/volume") or not os.path.isdir(directory):
         return {"versions": [], "error": "Папка задания недоступна"}
     safe = re.sub(r"[^A-Za-z0-9_-]", "", prefix or "")
-    rx = re.compile(r"^" + re.escape(safe) + r"_(\d{8})_(\d{6})\.(dt|cf)$")
+    rx = re.compile(r"^" + re.escape(safe) + r"_(\d{8})_(\d{6})\.(dt|cf)(\.gz)?$")
     versions = []
     try:
         names = os.listdir(directory)
@@ -892,8 +892,9 @@ class H(BaseHTTPRequestHandler):
             return
         if path == "/api/restore":
             src = os.path.realpath(data.get("cf") or data.get("dt") or "")
-            if not src.startswith("/volume") or not (src.lower().endswith(".dt") or src.lower().endswith(".cf")) or not os.path.isfile(src):
-                self._send(200, {"ok": False, "msg": "Выберите копию .dt или .cf"})
+            low = src.lower()
+            if not src.startswith("/volume") or not (low.endswith(".dt") or low.endswith(".dt.gz") or low.endswith(".cf") or low.endswith(".cf.gz")) or not os.path.isfile(src):
+                self._send(200, {"ok": False, "msg": "Выберите архив .dt.gz или .cf.gz"})
                 return
             data["pass"] = fill_secret(data, "pass")
             data["cf"] = src

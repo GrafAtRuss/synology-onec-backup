@@ -179,7 +179,7 @@ input[type="radio"], input[type="checkbox"] { width:16px; height:16px; max-width
           <button class="btn sec" type="button" onclick="createFolder()">Создать папку</button>
         </div>
         <input type="hidden" id="w_nas">
-        <div class="hint" id="nasHint">Сюда сохраняется файл .dt — информационная база целиком, вместе с данными. Рядом пакет сам пишет файл задания.</div>
+        <div class="hint" id="nasHint">Сюда сохраняется архив .dt.gz — информационная база целиком, вместе с данными. Рядом пакет сам пишет файл задания.</div>
       </div>
       <div class="step" id="s4">
         <label class="hb-check"><input type="checkbox" id="schedOn" checked onchange="toggleBlock('schedBox', this.checked)"> Включить расписание</label>
@@ -225,7 +225,7 @@ input[type="radio"], input[type="checkbox"] { width:16px; height:16px; max-width
   <div class="wiz">
     <h2>Подключить папку с копиями<button type="button" onclick="closeConnect()">×</button></h2>
     <div class="inner">
-      <div class="hint" style="margin-top:0">Выберите папку, в которой уже лежат файлы .dt или .cf. Файл задания хранится там же.</div>
+      <div class="hint" style="margin-top:0">Выберите папку, в которой уже лежат архивы .dt.gz или .cf.gz. Файл задания хранится там же.</div>
       <div class="tree" style="margin-top:10px">
         <div class="tree-head"><span id="conPath">Общие папки</span><button class="btn sec" type="button" onclick="pickConnect()">Выбрать</button></div>
         <div class="tree-body" id="conList"></div>
@@ -579,8 +579,8 @@ function showStep(){
   if (hint) {
     const config = (document.querySelector('input[name=object]:checked') || {}).value === "config";
     hint.textContent = config
-      ? "Сюда сохраняется файл .cf — только конфигурация, без данных. Рядом пакет сам пишет файл задания."
-      : "Сюда сохраняется файл .dt — информационная база целиком, вместе с данными. Рядом пакет сам пишет файл задания.";
+      ? "Сюда сохраняется архив .cf.gz — только конфигурация, без данных. Рядом пакет сам пишет файл задания."
+      : "Сюда сохраняется архив .dt.gz — информационная база целиком, вместе с данными. Рядом пакет сам пишет файл задания.";
   }
 }
 function goStep(n){
@@ -1036,8 +1036,10 @@ async function openRestore(){
   document.getElementById("rmask").classList.add("on");
   try {
     const d = await api("/api/versions?dir="+encodeURIComponent(t.nas_dir||"")+"&prefix="+encodeURIComponent(t.file_prefix||""));
-    const want = t.object==="config" ? ".cf" : ".dt";
-    const rows = (d.versions || []).filter(v => String(v.path||"").toLowerCase().endsWith(want));
+    const rows = (d.versions || []).filter(v => {
+      const path = String(v.path || "").toLowerCase();
+      return t.object==="config" ? (path.endsWith(".cf") || path.endsWith(".cf.gz")) : (path.endsWith(".dt") || path.endsWith(".dt.gz"));
+    });
     if (!rows.length) { box.innerHTML = '<div class="hint" style="padding:10px">Копий ещё нет.</div>'; return; }
     box.innerHTML = rows.map(v => '<label class="frow"><input type="radio" name="rver" value="'+esc(v.path)+'" onchange="restoreCf=this.value"> '+esc(v.label)+'</label>').join("");
   } catch(e) { box.innerHTML = '<div class="err" style="padding:10px">'+esc(e.message)+'</div>'; }
