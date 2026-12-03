@@ -22,6 +22,10 @@ TASKS = os.path.join(VAR, "tasks.json")
 LOG = os.path.join(VAR, "backup.log")
 STATUS = os.path.join(VAR, "status.json")
 _log_path = LOG
+_job_id = ""
+_pause_note = "На паузе"
+_paused_total = 0.0
+_control_off = False
 
 
 def task_log_path(task_id):
@@ -32,7 +36,11 @@ def task_log_path(task_id):
 
 
 def use_log(task_id):
-    global _log_path
+    global _log_path, _job_id, _paused_total, _pause_note, _control_off
+    _job_id = str(task_id or "")
+    _paused_total = 0.0
+    _pause_note = "На паузе"
+    _control_off = False
     _log_path = task_log_path(task_id)
 
 
@@ -147,6 +155,8 @@ def alive_ids():
 
 def set_status(**kw):
     task_id = str(kw.get("task_id") or "")
+    if kw.get("phase") != "pause" and task_id and control_get(task_id) == "pause":
+        return
     data = {
         "running": bool(kw.get("running")),
         "task_id": task_id,
@@ -165,6 +175,135 @@ def set_status(**kw):
         os.replace(tmp, path)
     except Exception:
         pass
+
+
+class JobStopped(Exception):
+    pass
+
+
+def control_path(task_id):
+    return os.path.join(VAR, "run", _safe_id(task_id) + ".ctrl")
+
+
+def clear_control(task_id):
+    try:
+        os.remove(control_path(task_id))
+    except OSError:
+        pass
+
+
+def ignore_control():
+    global _control_off
+    _control_off = True
+
+
+def control_get(task_id):
+    try:
+        text = open(control_path(task_id), encoding="utf-8").read().strip().lower()
+    except OSError:
+        return ""
+    if text in ("pause", "cancel"):
+        return text
+    return ""
+
+
+def request_control(task_id, action):
+    action = (action or "").strip().lower()
+    os.makedirs(os.path.join(VAR, "run"), exist_ok=True)
+    path = control_path(task_id)
+    if action == "resume":
+        clear_control(task_id)
+        return True
+    if action not in ("pause", "cancel"):
+        return False
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(action + "\n")
+    os.replace(tmp, path)
+    return True
+
+
+def signal_tree(proc, sig):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        try:
+            os.kill(proc.pid, sig)
+        except OSError:
+            pass
+
+
+def note_pause(task_id):
+    path = os.path.join(VAR, "state", _safe_id(task_id) + ".json")
+    data = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+    set_status(
+        running=True,
+        task_id=task_id,
+        db=data.get("db") or "",
+        percent=int(data.get("percent") or 0),
+        phase="pause",
+        message=_pause_note or "На паузе",
+    )
+
+
+def gate(task_id, proc=None):
+    global _paused_total
+    if _control_off:
+        return 0.0
+    task_id = str(task_id or "")
+    if not task_id:
+        return 0.0
+    if control_get(task_id) not in ("pause", "cancel"):
+        return 0.0
+    held = 0.0
+    stopped = False
+    told = False
+    while True:
+        action = control_get(task_id)
+        if action == "cancel":
+            if stopped:
+                signal_tree(proc, signal.SIGCONT)
+            signal_tree(proc, signal.SIGTERM)
+            time.sleep(0.2)
+            signal_tree(proc, signal.SIGKILL)
+            raise JobStopped("Копирование отменено")
+        if action != "pause":
+            if stopped:
+                signal_tree(proc, signal.SIGCONT)
+                log("Продолжение")
+            return held
+        if not told:
+            told = True
+            log("Пауза")
+            try:
+                note_pause(task_id)
+            except Exception:
+                pass
+        if proc is not None and not stopped:
+            try:
+                alive = proc.poll() is None
+            except Exception:
+                alive = False
+            if alive:
+                signal_tree(proc, signal.SIGSTOP)
+                stopped = True
+        time.sleep(0.5)
+        held += 0.5
+        _paused_total += 0.5
 
 
 def update_task_result(task_id, status, message=""):
@@ -709,6 +848,10 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
         started = time.time()
         quiet = 0
         while True:
+            held = gate(task_id, proc)
+            if held:
+                quiet = 0
+                started += held
             code = proc.poll()
             if on_tick:
                 on_tick(tail_text(out_path))
@@ -1494,7 +1637,7 @@ def backup_task(task):
         return ""
 
     def tick(_text):
-        elapsed = int(time.time() - begun)
+        elapsed = max(0, int(time.time() - begun - _paused_total))
         clock = "%d с" % elapsed if elapsed < 60 else "%d мин" % (elapsed // 60)
         size = os.path.getsize(dest) if os.path.isfile(dest) else 0
         amount = _amount(size)
@@ -1509,19 +1652,23 @@ def backup_task(task):
 
     log("Конфигуратор выгружает базу. Это может занять долго: файл появится ближе к концу, ход пишется каждые 30 секунд.")
     set_status(running=True, task_id=task.get("id"), percent=10, phase="dump", message="Выгрузка началась. Файл копии появится ближе к концу.")
-    code, text = open_designer(task, binary, ["/DumpCfg" if config else "/DumpIB", dest, "/Out", out_path], out_path, 14400, tick, task.get("id"))
-    if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
-        if os.path.isfile(dest) and os.path.getsize(dest) < 64:
-            os.remove(dest)
-        raw = (text or "").strip()
-        if raw:
-            raw = re.sub(r"(/P)\S*", r"\1***", raw)
-            raw = re.sub(r"(--(?:cluster|infobase|agent)-pwd=)\S*", r"\1***", raw)
-            log(raw[-1200:])
-        raise RuntimeError(human_1c(text, code) if text or code else ("Платформа 1С не смогла выгрузить конфигурацию" if config else "Платформа 1С не смогла выгрузить базу"))
-    log("Копия сохранена: %s" % dest)
-    set_status(running=True, task_id=task.get("id"), percent=94, phase="archive", message="Архивация копии")
-    dest = archive_file(dest, task.get("id"))
+    try:
+        code, text = open_designer(task, binary, ["/DumpCfg" if config else "/DumpIB", dest, "/Out", out_path], out_path, 14400, tick, task.get("id"))
+        if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
+            if os.path.isfile(dest) and os.path.getsize(dest) < 64:
+                os.remove(dest)
+            raw = (text or "").strip()
+            if raw:
+                raw = re.sub(r"(/P)\S*", r"\1***", raw)
+                raw = re.sub(r"(--(?:cluster|infobase|agent)-pwd=)\S*", r"\1***", raw)
+                log(raw[-1200:])
+            raise RuntimeError(human_1c(text, code) if text or code else ("Платформа 1С не смогла выгрузить конфигурацию" if config else "Платформа 1С не смогла выгрузить базу"))
+        log("Копия сохранена: %s" % dest)
+        set_status(running=True, task_id=task.get("id"), percent=94, phase="archive", message="Архивация копии")
+        dest = archive_file(dest, task.get("id"))
+    except JobStopped:
+        _drop_copy(dest)
+        raise
     rotate(task, folder)
     set_status(running=False, task_id=task.get("id"), percent=100, phase="done", message="Конфигурация сохранена в архиве" if config else "База сохранена в архиве")
 
@@ -1536,6 +1683,18 @@ def _amount(size):
     return "0"
 
 
+def _drop_copy(path):
+    if not path:
+        return
+    for item in (path, path + ".gz"):
+        try:
+            if os.path.isfile(item):
+                os.remove(item)
+                log("Удалена незаконченная копия: %s" % os.path.basename(item))
+        except OSError as exc:
+            log("Не удалось удалить %s: %s" % (item, exc))
+
+
 def archive_file(dest, task_id=""):
     import gzip
     gz = dest + ".gz"
@@ -1543,18 +1702,23 @@ def archive_file(dest, task_id=""):
     total = os.path.getsize(dest) if os.path.isfile(dest) else 0
     read = 0
     noted = 0
-    with open(dest, "rb") as src, gzip.open(gz, "wb", compresslevel=6) as out:
-        while True:
-            chunk = src.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            read += len(chunk)
-            if read - noted >= 64 * 1024 * 1024:
-                noted = read
-                message = "Архивация: %s из %s" % (_amount(read), _amount(total))
-                set_status(running=True, task_id=task_id, percent=94, phase="archive", message=message)
-                log(message)
+    try:
+        with open(dest, "rb") as src, gzip.open(gz, "wb", compresslevel=6) as out:
+            while True:
+                gate(task_id or _job_id)
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                read += len(chunk)
+                if read - noted >= 64 * 1024 * 1024:
+                    noted = read
+                    message = "Архивация: %s из %s" % (_amount(read), _amount(total))
+                    set_status(running=True, task_id=task_id, percent=94, phase="archive", message=message)
+                    log(message)
+    except JobStopped:
+        _drop_copy(dest)
+        raise
     if not os.path.isfile(gz) or os.path.getsize(gz) < 32:
         try:
             os.remove(gz)
@@ -1575,12 +1739,20 @@ def unpack_gz(path):
     folder = os.path.join(VAR, "tmp")
     os.makedirs(folder, exist_ok=True)
     raw = os.path.join(folder, "restore-%s%s" % (os.getpid(), inner))
-    with gzip.open(path, "rb") as src, open(raw, "wb") as out:
-        while True:
-            chunk = src.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
+    try:
+        with gzip.open(path, "rb") as src, open(raw, "wb") as out:
+            while True:
+                gate(_job_id)
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+    except JobStopped:
+        try:
+            os.remove(raw)
+        except OSError:
+            pass
+        raise
     if not os.path.isfile(raw) or os.path.getsize(raw) < 64:
         try:
             os.remove(raw)
@@ -1623,7 +1795,7 @@ def restore_job(job):
             unpacked = load
 
         def tick(_text):
-            elapsed = int(time.time() - begun)
+            elapsed = max(0, int(time.time() - begun - _paused_total))
             clock = "%d с" % elapsed if elapsed < 60 else "%d мин" % (elapsed // 60)
             message = "Восстановление идёт %s. Платформа записывает данные в базу." % clock
             set_status(running=True, task_id=task_id, percent=min(90, 15 + elapsed // 60), phase="restore", message=message)
@@ -1849,11 +2021,19 @@ def main():
             if not mark_running(task_id):
                 log("Задание уже выполняется, восстановление не запущено")
                 return 1
+            clear_control(task_id)
             try:
                 restore_job(job)
+                return 0
+            except JobStopped:
+                log("Копирование отменено")
+                notify("Восстановление отменено")
+                update_task_result(task_id, "cancel", "Отменено")
+                set_status(running=False, task_id=task_id, percent=0, phase="cancel", message="Отменено")
+                return 0
             finally:
+                clear_control(task_id)
                 clear_running(task_id)
-            return 0
         except Exception as exc:
             log("Ошибка восстановления: %s" % exc)
             notify("Не удалось восстановить базу: %s" % exc)
@@ -1925,10 +2105,17 @@ def main():
             log("Задание «%s» уже выполняется, повторный запуск пропущен" % name)
             continue
         try:
+            clear_control(task.get("id"))
             log("=== %s ===" % name)
             update_task_result(task.get("id"), "run", "Выполняется")
             try:
                 backup_task(task)
+            except JobStopped:
+                log("Копирование отменено")
+                notify("Задание «%s» отменено" % name)
+                update_task_result(task.get("id"), "cancel", "Отменено")
+                set_status(running=False, task_id=task.get("id"), percent=0, phase="cancel", message="Отменено")
+                continue
             except Exception as exc:
                 rc = 1
                 detail = str(exc).strip() or "Не удалось сохранить базу"
@@ -1950,6 +2137,7 @@ def main():
             except Exception as exc:
                 log("Не удалось записать файл задания рядом с копиями: %s" % exc)
         finally:
+            clear_control(task.get("id"))
             clear_running(task.get("id"))
     return rc
 

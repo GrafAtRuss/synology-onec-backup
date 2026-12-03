@@ -105,7 +105,7 @@ def write_tasks(tasks):
         for task in tasks:
             old = current.get(str(task.get("id") or "")) or {}
             fresh = old.get("last_status")
-            if fresh in ("ok", "error") and task.get("last_status") in ("run", "", None) and str(task.get("id") or "") not in alive:
+            if fresh in ("ok", "error", "cancel") and task.get("last_status") in ("run", "", None) and str(task.get("id") or "") not in alive:
                 task["last_status"] = fresh
                 if old.get("last_message"):
                     task["last_message"] = old.get("last_message")
@@ -301,6 +301,11 @@ def heal_stuck():
                 task["last_message"] = state.get("message") or "Готово без ошибок"
                 changed = True
                 continue
+            if phase == "cancel":
+                task["last_status"] = "cancel"
+                task["last_message"] = "Отменено"
+                changed = True
+                continue
             if not updated or now - updated < 120:
                 continue
             task["last_status"] = "error"
@@ -337,7 +342,7 @@ def collect_status():
                 continue
             tid = str(row.get("task_id") or "")
             phase = row.get("phase") or ""
-            row["running"] = tid in alive and phase not in ("done", "error")
+            row["running"] = tid in alive and phase not in ("done", "error", "cancel")
             rows.append(row)
     active = [row for row in rows if row.get("running")]
     primary = {}
@@ -877,6 +882,18 @@ class H(BaseHTTPRequestHandler):
             return
         if path == "/api/import":
             self._send(200, import_tasks(data))
+            return
+        if path == "/api/control":
+            action = (data.get("action") or "").strip().lower()
+            tid = data.get("id") or ""
+            if action not in ("pause", "resume", "cancel"):
+                self._send(200, {"ok": False, "msg": "Неизвестная команда"})
+                return
+            if not task_busy(tid):
+                self._send(200, {"ok": False, "msg": "Задание сейчас не выполняется."})
+                return
+            jobs.request_control(tid, action)
+            self._send(200, {"ok": True})
             return
         if path == "/api/backup":
             if not start_backup(data.get("id") or ""):

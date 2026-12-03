@@ -20,6 +20,8 @@ html,body { margin:0; height:100%; font:13px/1.45 "Segoe UI", system-ui, Arial, 
 .st.ok { background:#2eaa4b; color:#fff; }
 .st.bad { background:#e24b3b; color:#fff; }
 .st.run { background:#fff; border:3px solid #d6e8fb; border-top-color:#0576e8; color:transparent; animation:spin .8s linear infinite; }
+.st.pause { background:#fff; border:3px solid #e6a317; color:transparent; }
+.st.stop { background:#8a9099; color:#fff; }
 @keyframes spin { to { transform:rotate(360deg); } }
 .empty { color:var(--muted); text-align:center; padding:36px 16px; }
 .side-foot { border-top:1px solid var(--line); padding:8px 10px; }
@@ -45,6 +47,9 @@ pre.log { background:#1e1e1e; color:#d6d6d6; padding:10px; border-radius:4px; ma
 .prog-bar { height:100%; width:0; background:#0576e8; }
 .prog-bar.err { background:#d53b3b; }
 .prog-bar.ok { background:#2f9e44; }
+.prog-bar.pause { background:#e6a317; }
+.prog-bar.stop { background:#8a9099; }
+.prog-acts { display:flex; gap:8px; margin-top:8px; }
 .prog-bar.work { width:100%; background:repeating-linear-gradient(90deg,#0576e8 0 18px,#8ec4f6 18px 36px); background-size:72px 100%; animation:progslide 1.1s linear infinite; }
 @keyframes progslide { from { background-position:0 0; } to { background-position:72px 0; } }
 .mask { position:fixed; inset:0; background:rgba(0,0,0,.35); display:none; align-items:center; justify-content:center; z-index:20; }
@@ -373,23 +378,27 @@ async function api(path, opts){
 
 function taskState(t){
   const job = ((live && live.jobs) || []).find(j => String(j.task_id)===String(t.id));
-  if (job && job.running) return "run";
+  if (job && job.running) return job.phase==="pause" ? "pause" : "run";
   if (t.last_status==="ok") return "ok";
   if (t.last_status==="error") return "bad";
+  if (t.last_status==="cancel") return "stop";
   if (t.last_status==="run") return "run";
   return "never";
 }
 function stateTitle(t){
   const job = ((live && live.jobs) || []).find(j => String(j.task_id)===String(t.id));
   if (job && job.running) {
+    if (job.phase==="pause") return "На паузе";
     const msg = String(job.message || "").trim();
     if (msg) return msg.length > 90 ? msg.slice(0, 90) + "…" : msg;
     return "Выполняется";
   }
   const s = taskState(t);
+  if (s==="pause") return "На паузе";
   if (s==="run") return "Выполняется";
   if (s==="ok") return "Готово без ошибок" + (t.last_run ? ", "+t.last_run : "");
   if (s==="bad") return "Готово с ошибками" + (t.last_run ? ", "+t.last_run : "");
+  if (s==="stop") return "Отменено" + (t.last_run ? ", "+t.last_run : "");
   return "Не выполнялось";
 }
 function renderList(){
@@ -397,7 +406,7 @@ function renderList(){
   if (!tasks.length){ el.innerHTML = '<div class="empty">Нет заданий.<br>Нажмите + чтобы создать.</div>'; return; }
   el.innerHTML = tasks.map(t => {
     const s = taskState(t);
-    const mark = s==="ok" ? "✓" : (s==="bad" ? "!" : "");
+    const mark = s==="ok" ? "✓" : (s==="bad" ? "!" : (s==="stop" ? "×" : ""));
     return '<div class="task'+(t.id===selected?' active':'')+'" onclick="showTask(\''+esc(t.id)+'\')"><span class="st '+s+'">'+mark+'</span><div><b>'+esc(t.name)+'</b><div class="hint">'+esc(stateTitle(t))+'</div></div></div>';
   }).join("");
 }
@@ -421,7 +430,7 @@ function showTask(id){
     '<button class="btn sec" onclick="deleteTask()">Удалить</button></div></div></div>'+
     '<div class="grid"><div class="card"><h3>'+(t.object==="config"?"Конфигурация":"База")+'</h3><div class="pad kv"><div>Платформа</div><div>'+esc(platLabel(t.platform_id))+'</div><div>'+(t.object==="config"?"Конфигурация":"База")+'</div><div>'+esc(where)+'</div><div>Пользователь</div><div>'+esc(t.user||"—")+'</div></div></div>'+
     '<div class="card"><h3>Куда</h3><div class="pad kv"><div>Папка</div><div>'+esc(t.nas_dir||"—")+'</div><div>Расписание</div><div>'+esc(schedText(t))+'</div><div>Ротация</div><div>'+esc(rotText(t))+'</div></div></div></div>'+
-    '<div class="prog" id="prog"'+(taskState(t)==="run" ? "" : ' style="display:none"')+'><div class="prog-top"><span id="progMsg">'+(taskState(t)==="run" ? "Выполняется. Ход пишется в журнал ниже." : "Ожидание")+'</span><b id="progPct"></b></div><div class="prog-track"><div class="prog-bar'+(taskState(t)==="run" ? " work" : "")+'" id="progBar"></div></div></div>'+
+    '<div class="prog" id="prog"'+(taskState(t)==="run" || taskState(t)==="pause" ? "" : ' style="display:none"')+'><div class="prog-top"><span id="progMsg">'+(taskState(t)==="run" || taskState(t)==="pause" ? "Выполняется. Ход пишется в журнал ниже." : "Ожидание")+'</span><b id="progPct"></b></div><div class="prog-track"><div class="prog-bar'+(taskState(t)==="run" ? " work" : "")+'" id="progBar"></div></div><div class="prog-acts" id="progActs" style="display:none"><button class="btn sec" id="pauseBtn" type="button">Пауза</button><button class="btn sec" id="cancelBtn" type="button">Отмена</button></div></div>'+
     '<pre class="log" id="log">Загрузка журнала…</pre>';
   api("/api/logs?id="+encodeURIComponent(id)).then(d => { const n=document.getElementById("log"); if(n) n.textContent = d.logs || "Журнал этого задания пуст."; }).catch(()=>{});
   refreshProgress();
@@ -1087,7 +1096,7 @@ async function refreshProgress(){
     live = d || live;
     const jobs = (d && d.jobs) || [];
     const finished = prev.some(j => j.running && !jobs.some(n => n.running && String(n.task_id)===String(j.task_id)));
-    const stale = tasks.some(t => t.last_status==="run" && jobs.some(j => String(j.task_id)===String(t.id) && !j.running && (j.phase==="done" || j.phase==="error")));
+    const stale = tasks.some(t => t.last_status==="run" && jobs.some(j => String(j.task_id)===String(t.id) && !j.running && (j.phase==="done" || j.phase==="error" || j.phase==="cancel")));
     if (finished || stale) {
       const all = await api("/api/tasks");
       tasks = all.tasks || tasks;
@@ -1115,14 +1124,36 @@ async function refreshProgress(){
     const phase = (job && job.phase) || "";
     const moving = !!running && (phase==="dump" || phase==="restore" || phase==="archive" || phase==="start" || !phase);
     if (bar) {
-      bar.className = "prog-bar" + (phase==="error" ? " err" : (!running ? " ok" : (moving ? " work" : "")));
+      bar.className = "prog-bar" + (phase==="error" ? " err" : (phase==="cancel" ? " stop" : (phase==="pause" ? " pause" : (!running ? " ok" : (moving ? " work" : "")))));
       bar.style.width = moving ? "100%" : (pct+"%");
     }
     const pctNode = document.getElementById("progPct");
     if (pctNode) pctNode.textContent = moving ? "" : (pct+"%");
     const msgNode = document.getElementById("progMsg");
     if (msgNode) msgNode.textContent = (job && job.message) || (running ? "Выполняется. Ход пишется в журнал ниже." : "Готово");
+    paintJobControls(job && job.running ? job : (running ? {running:true, phase:""} : null));
   } catch(e) {}
+}
+function paintJobControls(job){
+  const box = document.getElementById("progActs");
+  const btn = document.getElementById("pauseBtn");
+  const cancel = document.getElementById("cancelBtn");
+  if (!box || !btn) return;
+  if (cancel) cancel.onclick = function(){ controlJob("cancel"); };
+  if (!job || !job.running) { box.style.display = "none"; return; }
+  box.style.display = "flex";
+  const paused = job.phase === "pause";
+  btn.textContent = paused ? "Продолжить" : "Пауза";
+  btn.onclick = function(){ controlJob(paused ? "resume" : "pause"); };
+}
+async function controlJob(action){
+  if (!selected) return;
+  if (action === "cancel" && !confirm("Отменить копирование? Незаконченная копия будет удалена.")) return;
+  try {
+    const d = await api("/api/control", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: selected, action: action})});
+    if (d && d.ok === false) notice(d.msg || "Не выполнено");
+  } catch(e) { notice(e.message); }
+  setTimeout(refreshProgress, 400);
 }
 function openLicense(){
   if (lic.activated && lic.key_set !== false && lic.message) { showInfo(); return; }
