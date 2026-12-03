@@ -1272,6 +1272,56 @@ def list_server_bases(task, binary):
     return bases
 
 
+def release_sessions(task, binary):
+    if (task.get("ib_kind") or "server") == "file":
+        return
+    name = (task.get("ib_name") or "").strip().lower()
+    if not name:
+        return
+    try:
+        rows = list_server_bases(task, binary)
+    except Exception as exc:
+        log("Сеансы не проверены: %s" % exc)
+        return
+    match = None
+    for item in rows:
+        if item["name"].lower() == name:
+            match = item
+            break
+    if not match or not match.get("id") or not match.get("cluster"):
+        return
+    rac = rac_binary(binary)
+    if not rac:
+        return
+    host = (task.get("server_host") or "").strip()
+    if not host and task.get("server"):
+        host = str(task.get("server")).split("\\")[0].split(":")[0]
+    ip = _ipv4_of(host)
+    addr = "%s:%s" % (host, match.get("port") or task.get("cluster_port") or "1540")
+    user = (task.get("cluster_user") or "").strip()
+    args = ["session", "list", "--cluster=%s" % match["cluster"], "--infobase=%s" % match["id"]]
+    if user:
+        args.append("--cluster-user=%s" % user)
+        args.append("--cluster-pwd=%s" % (task.get("cluster_pass") or ""))
+    args.append(addr)
+    env = env_for(binary, task.get("id") or "dump")
+    _code, text = run_rac(rac, args, env, None, ip)
+    sessions = []
+    for block in parse_rac(text):
+        sid = block.get("session")
+        if sid and sid not in sessions:
+            sessions.append(sid)
+    for sid in sessions:
+        term = ["session", "terminate", "--cluster=%s" % match["cluster"], "--session=%s" % sid]
+        if user:
+            term.append("--cluster-user=%s" % user)
+            term.append("--cluster-pwd=%s" % (task.get("cluster_pass") or ""))
+        term.append(addr)
+        run_rac(rac, term, env, None, ip)
+    if sessions:
+        log("Закрыто сеансов базы: %s" % len(sessions))
+
+
 def prove_server_user(task, binary):
     name = (task.get("ib_name") or "").strip()
     if not name:
@@ -1361,6 +1411,13 @@ def backup_task(task):
     if not folder.startswith("/volume"):
         raise RuntimeError("Не выбрана папка на NAS")
     os.makedirs(folder, exist_ok=True)
+    probe = os.path.join(folder, ".onec-write")
+    try:
+        with open(probe, "w", encoding="utf-8") as handle:
+            handle.write("ok")
+        os.remove(probe)
+    except OSError:
+        raise RuntimeError("Нет права записать копию в %s. Выдайте пользователю OneCBackup запись в эту папку." % folder)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = "%s_%s.dt" % (prefix_of(task), stamp)
     dest = os.path.join(folder, filename)
@@ -1368,6 +1425,7 @@ def backup_task(task):
     name = task.get("name") or "Задание"
     set_status(running=True, task_id=task.get("id"), percent=8, phase="start", message="Запуск платформы 1С")
     log("Выгрузка базы «%s» вместе с данными" % name)
+    release_sessions(task, binary)
 
     def tick(_text):
         set_status(running=True, task_id=task.get("id"), percent=45, phase="dump", message="Выгрузка базы «%s» вместе с данными" % name)
@@ -1376,6 +1434,11 @@ def backup_task(task):
     if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
         if os.path.isfile(dest) and os.path.getsize(dest) < 64:
             os.remove(dest)
+        raw = (text or "").strip()
+        if raw:
+            raw = re.sub(r"(/P)\S*", r"\1***", raw)
+            raw = re.sub(r"(--(?:cluster|infobase|agent)-pwd=)\S*", r"\1***", raw)
+            log(raw[-1200:])
         raise RuntimeError(human_1c(text, code) if text or code else "Платформа 1С не смогла выгрузить базу")
     log("Копия сохранена: %s" % dest)
     rotate(task, folder)
@@ -1591,10 +1654,13 @@ def main():
                 backup_task(task)
             except Exception as exc:
                 rc = 1
-                log("Ошибка: %s" % exc)
-                notify("Задание «%s»: не удалось сохранить базу" % name)
+                detail = str(exc).strip() or "Не удалось сохранить базу"
+                if len(detail) > 280:
+                    detail = detail[:280] + "…"
+                log("Ошибка: %s" % detail)
+                notify("Задание «%s»: %s" % (name, detail))
                 update_task_result(task.get("id"), "error", "Готово с ошибками")
-                set_status(running=False, task_id=task.get("id"), percent=100, phase="error", message="Не удалось сохранить базу")
+                set_status(running=False, task_id=task.get("id"), percent=100, phase="error", message=detail)
                 try:
                     write_task_book(task)
                 except Exception:

@@ -1020,7 +1020,7 @@ async function refreshProgress(){
     const job = jobs.find(j => String(j.task_id)===String(selected));
     if (!job) { box.style.display = "none"; return; }
     const fresh = (Date.now()/1000 - (job.updated || 0)) < 1200;
-    if (job.running) {
+    if (job.running || fresh) {
       const logs = await api("/api/logs?id="+encodeURIComponent(selected));
       const n = document.getElementById("log");
       if (n && logs.logs) { n.textContent = logs.logs; n.scrollTop = n.scrollHeight; }
