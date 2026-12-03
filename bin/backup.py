@@ -1607,8 +1607,11 @@ def restore_job(job):
     name = job.get("name") or ("конфигурация" if config else "база")
     where = job.get("ib_name") or job.get("server") or job.get("file_path") or name
     set_status(running=True, task_id=task_id, percent=10, phase="restore", message="Восстановление в «%s»" % where)
+    update_task_result(task_id, "run", "Восстановление")
     log("Восстановление %s из %s в %s" % ("конфигурации" if config else "базы", os.path.basename(src), where))
     unpacked = ""
+    begun = time.time()
+    noted = [0]
     try:
         load = src
         if low.endswith(".dt.gz") or low.endswith(".cf.gz"):
@@ -1618,7 +1621,13 @@ def restore_job(job):
             unpacked = load
 
         def tick(_text):
-            set_status(running=True, task_id=task_id, percent=55, phase="restore", message="Восстановление в «%s»" % where)
+            elapsed = int(time.time() - begun)
+            clock = "%d с" % elapsed if elapsed < 60 else "%d мин" % (elapsed // 60)
+            message = "Восстановление идёт %s. Платформа записывает данные в базу." % clock
+            set_status(running=True, task_id=task_id, percent=min(90, 15 + elapsed // 60), phase="restore", message=message)
+            if elapsed - noted[0] >= 60:
+                noted[0] = elapsed
+                log(message)
 
         extra = ["/LoadCfg", load, "/UpdateDBCfg", "/Out", out_path] if config else ["/RestoreIB", load, "/Out", out_path]
         code, text = open_designer(job, binary, extra, out_path, 14400, tick, task_id)
@@ -1833,7 +1842,13 @@ def main():
                 job = json.load(handle)
             task_id = job.get("task_id") or ""
             use_log(task_id)
-            restore_job(job)
+            if not mark_running(task_id):
+                log("Задание уже выполняется, восстановление не запущено")
+                return 1
+            try:
+                restore_job(job)
+            finally:
+                clear_running(task_id)
             return 0
         except Exception as exc:
             log("Ошибка восстановления: %s" % exc)

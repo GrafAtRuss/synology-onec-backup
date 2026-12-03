@@ -891,6 +891,9 @@ class H(BaseHTTPRequestHandler):
             self._test(data)
             return
         if path == "/api/restore":
+            if task_busy(data.get("task_id")):
+                self._send(200, {"ok": False, "msg": "Это задание уже выполняется."})
+                return
             src = os.path.realpath(data.get("cf") or data.get("dt") or "")
             low = src.lower()
             if not src.startswith("/volume") or not (low.endswith(".dt") or low.endswith(".dt.gz") or low.endswith(".cf") or low.endswith(".cf.gz")) or not os.path.isfile(src):

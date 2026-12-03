@@ -1103,9 +1103,10 @@ async function refreshProgress(){
     box.style.display = "block";
     const pct = Math.max(0, Math.min(100, Number(job.percent)||0));
     const bar = document.getElementById("progBar");
-    bar.className = "prog-bar" + (job.phase==="error" ? " err" : (!job.running ? " ok" : (job.phase==="dump" ? " work" : "")));
-    bar.style.width = (job.running && job.phase==="dump") ? "100%" : (pct+"%");
-    document.getElementById("progPct").textContent = (job.running && job.phase==="dump") ? "" : (pct+"%");
+    const moving = job.running && (job.phase==="dump" || job.phase==="restore" || job.phase==="archive");
+    bar.className = "prog-bar" + (job.phase==="error" ? " err" : (!job.running ? " ok" : (moving ? " work" : "")));
+    bar.style.width = moving ? "100%" : (pct+"%");
+    document.getElementById("progPct").textContent = moving ? "" : (pct+"%");
     document.getElementById("progMsg").textContent = job.message || (job.running ? "Выполняется" : "Готово");
   } catch(e) {}
 }
