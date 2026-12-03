@@ -45,6 +45,8 @@ pre.log { background:#1e1e1e; color:#d6d6d6; padding:10px; border-radius:4px; ma
 .prog-bar { height:100%; width:0; background:#0576e8; }
 .prog-bar.err { background:#d53b3b; }
 .prog-bar.ok { background:#2f9e44; }
+.prog-bar.work { width:100%; background:repeating-linear-gradient(90deg,#0576e8 0 18px,#8ec4f6 18px 36px); background-size:72px 100%; animation:progslide 1.1s linear infinite; }
+@keyframes progslide { from { background-position:0 0; } to { background-position:72px 0; } }
 .mask { position:fixed; inset:0; background:rgba(0,0,0,.35); display:none; align-items:center; justify-content:center; z-index:20; }
 .mask.on { display:flex; }
 .wiz { width:760px; max-width:calc(100vw - 32px); max-height:calc(100vh - 16px); background:#fff; border-radius:4px; box-shadow:0 12px 40px rgba(0,0,0,.28); overflow:hidden; display:flex; flex-direction:column; }
@@ -1008,7 +1010,8 @@ async function refreshProgress(){
     live = d || live;
     const jobs = (d && d.jobs) || [];
     const finished = prev.some(j => j.running && !jobs.some(n => n.running && String(n.task_id)===String(j.task_id)));
-    if (finished) {
+    const stale = tasks.some(t => t.last_status==="run" && jobs.some(j => String(j.task_id)===String(t.id) && !j.running && (j.phase==="done" || j.phase==="error")));
+    if (finished || stale) {
       const all = await api("/api/tasks");
       tasks = all.tasks || tasks;
       platforms = all.platforms || platforms;
@@ -1029,9 +1032,9 @@ async function refreshProgress(){
     box.style.display = "block";
     const pct = Math.max(0, Math.min(100, Number(job.percent)||0));
     const bar = document.getElementById("progBar");
-    bar.style.width = pct+"%";
-    bar.className = "prog-bar" + (job.phase==="error" ? " err" : (!job.running ? " ok" : ""));
-    document.getElementById("progPct").textContent = pct+"%";
+    bar.className = "prog-bar" + (job.phase==="error" ? " err" : (!job.running ? " ok" : (job.phase==="dump" ? " work" : "")));
+    bar.style.width = (job.running && job.phase==="dump") ? "100%" : (pct+"%");
+    document.getElementById("progPct").textContent = (job.running && job.phase==="dump") ? "" : (pct+"%");
     document.getElementById("progMsg").textContent = job.message || (job.running ? "Выполняется" : "Готово");
   } catch(e) {}
 }

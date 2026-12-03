@@ -1476,9 +1476,31 @@ def backup_task(task):
     set_status(running=True, task_id=task.get("id"), percent=8, phase="start", message="Запуск платформы 1С")
     log("Выгрузка базы «%s» вместе с данными" % name)
     release_sessions(task, binary)
+    begun = time.time()
+    noted = [0]
+
+    def _amount(size):
+        if size >= 1024 ** 3:
+            return "%.1f ГБ" % (size / float(1024 ** 3))
+        if size >= 1024 ** 2:
+            return "%d МБ" % (size // (1024 ** 2))
+        if size >= 1024:
+            return "%d КБ" % (size // 1024)
+        return ""
 
     def tick(_text):
-        set_status(running=True, task_id=task.get("id"), percent=45, phase="dump", message="Выгрузка базы «%s» вместе с данными" % name)
+        elapsed = int(time.time() - begun)
+        clock = "%d с" % elapsed if elapsed < 60 else "%d мин" % (elapsed // 60)
+        size = os.path.getsize(dest) if os.path.isfile(dest) else 0
+        amount = _amount(size)
+        if amount:
+            message = "Выгрузка идёт %s. Файл копии уже %s и растёт." % (clock, amount)
+        else:
+            message = "Выгрузка идёт %s. Платформа читает базу на сервере, файл копии появится ближе к концу." % clock
+        set_status(running=True, task_id=task.get("id"), percent=min(90, 10 + elapsed // 60), phase="dump", message=message)
+        if elapsed - noted[0] >= 60:
+            noted[0] = elapsed
+            log(message)
 
     code, text = open_designer(task, binary, ["/DumpIB", dest, "/Out", out_path], out_path, 14400, tick, task.get("id"))
     if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
