@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import datetime
 import binascii
+import errno
 import fcntl
 import glob
 import hashlib
@@ -119,37 +120,72 @@ def clear_running(task_id):
 
 
 def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
     if pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-    except OSError:
+    except OSError as exc:
+        # Процесс есть, но он чужого пользователя: для службы это всё ещё живая выгрузка.
+        if getattr(exc, "errno", None) == errno.EPERM:
+            return True
         return False
     return True
+
+
+def _pid_missing(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        return getattr(exc, "errno", None) != errno.EPERM
+    return False
 
 
 def alive_ids():
     folder = os.path.join(VAR, "run")
     found = []
-    if not os.path.isdir(folder):
-        return found
-    for name in os.listdir(folder):
-        if not name.endswith(".pid"):
-            continue
-        path = os.path.join(folder, name)
-        try:
-            lines = open(path, encoding="utf-8").read().splitlines()
-            pid = int(lines[0] or "0")
-            real = lines[1] if len(lines) > 1 else name[:-4]
-        except Exception:
-            pid, real = 0, name[:-4]
-        if _pid_alive(pid):
-            found.append(str(real))
-        else:
+    seen = set()
+    if os.path.isdir(folder):
+        for name in os.listdir(folder):
+            if not name.endswith(".pid"):
+                continue
+            path = os.path.join(folder, name)
             try:
-                os.remove(path)
-            except OSError:
-                pass
+                lines = open(path, encoding="utf-8").read().splitlines()
+                pid = int(lines[0] or "0")
+                real = lines[1] if len(lines) > 1 else name[:-4]
+            except Exception:
+                pid, real = 0, name[:-4]
+            if _pid_missing(pid):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            args = _proc_cmdline_args(pid)
+            if args and not _is_our_backup(args):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            found.append(str(real))
+            seen.add(str(real))
+    for task_id, pid in _scan_workers():
+        if task_id in seen:
+            continue
+        _adopt(task_id, pid)
+        found.append(task_id)
+        seen.add(task_id)
     return found
 
 
@@ -221,6 +257,542 @@ def request_control(task_id, action):
         handle.write(action + "\n")
     os.replace(tmp, path)
     return True
+
+_PKG_TOKEN = "OneCBackup"
+_COPY_SUFFIXES = (".dt", ".cf", ".dt.gz", ".cf.gz")
+
+
+def _proc_cmdline_args(pid):
+    try:
+        raw = open("/proc/%d/cmdline" % int(pid), "rb").read()
+    except (OSError, ValueError):
+        return None
+    if not raw:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+
+
+def _is_our_backup(args):
+    if not args:
+        return False
+    mine = os.path.abspath(__file__)
+    script = False
+    for arg in args:
+        text = str(arg).replace("\\", "/")
+        if os.path.abspath(text) == mine:
+            return True
+        if os.path.basename(text) in ("backup.py", "backup.sh"):
+            script = True
+    if not script:
+        return False
+    return _PKG_TOKEN in " ".join(str(arg) for arg in args)
+
+
+def _task_from_args(args):
+    if not args:
+        return ""
+    for index, arg in enumerate(args):
+        base = os.path.basename(str(arg).replace("\\", "/"))
+        if base in ("backup.py", "backup.sh") and index + 1 < len(args):
+            nxt = str(args[index + 1])
+            if nxt.startswith("-"):
+                continue
+            if re.match(r"^[A-Za-z0-9_-]{1,80}$", nxt):
+                return nxt
+        if arg == "--restore" and index + 1 < len(args):
+            path = args[index + 1]
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                tid = str(data.get("task_id") or data.get("id") or "")
+                if re.match(r"^[A-Za-z0-9_-]{1,80}$", tid):
+                    return tid
+    return ""
+
+
+def _scan_workers():
+    found = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return found
+    for name in names:
+        if not name.isdigit():
+            continue
+        args = _proc_cmdline_args(name)
+        if not args or not _is_our_backup(args):
+            continue
+        task_id = _task_from_args(args)
+        if not task_id:
+            continue
+        found.append((task_id, int(name)))
+    return found
+
+
+def _adopt(task_id, pid):
+    try:
+        os.makedirs(os.path.join(VAR, "run"), exist_ok=True)
+        path = pid_path(task_id)
+        tmp = path + ".adopt"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write("%s\n%s\n" % (int(pid), task_id))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def find_worker(task_id):
+    task_id = str(task_id or "")
+    if not task_id:
+        return 0
+    path = pid_path(task_id)
+    try:
+        pid = int(open(path, encoding="utf-8").read().splitlines()[0] or "0")
+    except Exception:
+        pid = 0
+    if pid and _pid_alive(pid):
+        args = _proc_cmdline_args(pid)
+        if args and _is_our_backup(args) and _task_from_args(args) == task_id:
+            return pid
+    for found_id, found_pid in _scan_workers():
+        if found_id == task_id:
+            _adopt(task_id, found_pid)
+            return found_pid
+    return 0
+
+
+def _boot_time():
+    try:
+        handle = open("/proc/stat", encoding="utf-8")
+    except OSError:
+        return 0
+    try:
+        for line in handle:
+            if line.startswith("btime "):
+                try:
+                    return int(line.split()[1])
+                except (IndexError, ValueError):
+                    return 0
+    finally:
+        handle.close()
+    return 0
+
+
+def _proc_started(pid):
+    try:
+        text = open("/proc/%d/stat" % int(pid), encoding="utf-8").read()
+    except (OSError, ValueError):
+        return 0.0
+    cut = text.rfind(")")
+    if cut < 0:
+        return 0.0
+    fields = text[cut + 2:].split()
+    try:
+        ticks = int(fields[19])
+    except (IndexError, ValueError):
+        return 0.0
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError, AttributeError):
+        hz = 100
+    btime = _boot_time()
+    if not btime or not hz:
+        return 0.0
+    return float(btime) + (float(ticks) / float(hz))
+
+
+def _code_mtime():
+    try:
+        return os.path.getmtime(os.path.abspath(__file__))
+    except OSError:
+        return 0.0
+
+
+def _installed_mark():
+    # Сборщик пакета ставит файлам старую дату, поэтому по mtime нельзя понять,
+    # успела ли выгрузка загрузиться уже с этим кодом. Ориентир — старт службы.
+    # Тест подменяет _code_mtime, и тогда берётся его значение.
+    try:
+        file_m = os.path.getmtime(os.path.abspath(__file__))
+    except OSError:
+        file_m = 0.0
+    try:
+        mark = float(_code_mtime() or 0)
+    except Exception:
+        mark = 0.0
+    if mark and file_m and abs(mark - file_m) > 5:
+        return mark
+    started = _proc_started(os.getpid())
+    parent = _proc_started(os.getppid()) if os.getppid() > 1 else 0.0
+    picks = []
+    if started > 0:
+        picks.append(started)
+    if parent > 0 and started > 0 and 0 <= (started - parent) < 86400:
+        picks.append(parent)
+    if picks:
+        return min(picks)
+    return mark or file_m or 0.0
+
+
+def _worker_live(pid):
+    # Процесс, запущенный уже этой службой, сам читает команду паузы.
+    # Более ранний процесс файл команды не увидит: его нужно остановить снаружи.
+    started = _proc_started(pid)
+    mark = _installed_mark()
+    if started <= 0 or mark <= 0:
+        return False
+    return started + 2.0 >= mark
+
+
+def _stat_fields(pid):
+    try:
+        text = open("/proc/%d/stat" % int(pid), encoding="utf-8").read()
+    except (OSError, ValueError):
+        return []
+    cut = text.rfind(")")
+    if cut < 0:
+        return []
+    return text[cut + 2:].split()
+
+
+def _children_of(pid):
+    kids = []
+    try:
+        parent = int(pid)
+    except (TypeError, ValueError):
+        return kids
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return kids
+    for name in names:
+        if not name.isdigit():
+            continue
+        fields = _stat_fields(name)
+        try:
+            ppid = int(fields[1])
+        except (IndexError, ValueError):
+            continue
+        if ppid == parent:
+            kids.append(int(name))
+    return kids
+
+
+def _tree(pid):
+    if not pid:
+        return []
+    order = [int(pid)]
+    seen = set(order)
+    index = 0
+    while index < len(order):
+        for kid in _children_of(order[index]):
+            if kid not in seen and kid > 1:
+                seen.add(kid)
+                order.append(kid)
+        index += 1
+    return order
+
+
+def _kill_pid(pid, sig):
+    try:
+        os.kill(int(pid), sig)
+        return True
+    except OSError:
+        return False
+
+
+def held_path(task_id):
+    return os.path.join(VAR, "run", _safe_id(task_id) + ".held")
+
+
+def _held_load(task_id):
+    try:
+        with open(held_path(task_id), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _held_save(task_id, pids, state, phase):
+    os.makedirs(os.path.join(VAR, "run"), exist_ok=True)
+    payload = {
+        "pids": [int(item) for item in pids],
+        "phase": phase if phase != "pause" else "",
+        "message": (state or {}).get("message") or "",
+        "percent": int((state or {}).get("percent") or 0),
+        "db": (state or {}).get("db") or "",
+    }
+    path = held_path(task_id)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _held_clear(task_id):
+    try:
+        os.remove(held_path(task_id))
+    except OSError:
+        pass
+
+
+def _append_log(task_id, msg):
+    line = "%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    try:
+        path = task_log_path(task_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _state_of_disk(task_id):
+    path = os.path.join(VAR, "state", _safe_id(task_id) + ".json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _state_fresh(task_id, limit=180):
+    data = _state_of_disk(task_id)
+    if not data:
+        return False, {}
+    phase = data.get("phase") or ""
+    if phase in ("done", "error", "cancel"):
+        return False, data
+    try:
+        updated = float(data.get("updated") or 0)
+    except (TypeError, ValueError):
+        updated = 0
+    if not updated or (time.time() - updated) > limit:
+        return False, data
+    return True, data
+
+
+def _load_task(task_id):
+    try:
+        with open(TASKS, encoding="utf-8") as handle:
+            tasks = json.load(handle)
+    except Exception:
+        return {}
+    if not isinstance(tasks, list):
+        return {}
+    for task in tasks:
+        if str(task.get("id") or "") != str(task_id):
+            continue
+        try:
+            return open_task(task)
+        except Exception:
+            return dict(task)
+    return {}
+
+
+def _fd_writable(pid, name):
+    try:
+        text = open("/proc/%d/fdinfo/%s" % (int(pid), name), encoding="utf-8", errors="replace").read()
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if not line.startswith("flags:"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            return False
+        try:
+            flags = int(parts[1], 8)
+        except ValueError:
+            return False
+        return (flags & 3) != 0
+    return False
+
+
+def _open_copies(pids):
+    found = []
+    for pid in pids:
+        folder = "/proc/%d/fd" % int(pid)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if not str(name).isdigit():
+                continue
+            try:
+                link = os.readlink(os.path.join(folder, name))
+            except OSError:
+                continue
+            if not link.startswith("/volume"):
+                continue
+            low = link.lower()
+            if not low.endswith(_COPY_SUFFIXES):
+                continue
+            if not _fd_writable(pid, name):
+                continue
+            if os.path.isfile(link) and link not in found:
+                found.append(link)
+    return found
+
+
+def _read_task_log(task_id):
+    try:
+        return open(task_log_path(task_id), encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+
+
+def _pause_text(task_id):
+    return "На паузе"
+
+
+def _legacy_cleanup(task_id, pids, copies):
+    for path in copies or []:
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+                _append_log(task_id, "Удалена незаконченная копия: %s" % os.path.basename(path))
+        except OSError as exc:
+            _append_log(task_id, "Не удалось удалить %s: %s" % (os.path.basename(path), exc))
+
+
+def _legacy_pause(task_id, pid, state):
+    if not pid:
+        return False, "Выгрузка ещё идёт, но её процесс сейчас не виден. Повторите через несколько секунд."
+    pids = _tree(pid)
+    phase = (state or {}).get("phase") or ""
+    if phase == "pause":
+        phase = ""
+    try:
+        _held_save(task_id, pids, state, phase)
+    except OSError:
+        pass
+    stopped = 0
+    for item in pids:
+        if _kill_pid(item, signal.SIGSTOP):
+            stopped += 1
+    if not stopped:
+        return False, "Не удалось поставить выгрузку на паузу."
+    set_status(
+        running=True,
+        task_id=task_id,
+        db=(state or {}).get("db") or "",
+        percent=int((state or {}).get("percent") or 0),
+        phase="pause",
+        message=_pause_text(task_id),
+    )
+    _append_log(task_id, "Пауза")
+    return True, ""
+
+
+def _legacy_resume(task_id, pid, state):
+    held = _held_load(task_id)
+    pids = []
+    for item in held.get("pids") or []:
+        try:
+            pids.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    if pid:
+        for item in _tree(pid):
+            if item not in pids:
+                pids.append(item)
+    for item in pids:
+        _kill_pid(item, signal.SIGCONT)
+    clear_control(task_id)
+    _held_clear(task_id)
+    phase = held.get("phase") or ""
+    if phase == "pause":
+        phase = ""
+    message = held.get("message") or "Продолжение"
+    set_status(
+        running=True,
+        task_id=task_id,
+        db=held.get("db") or (state or {}).get("db") or "",
+        percent=int(held.get("percent") or (state or {}).get("percent") or 0),
+        phase=phase,
+        message=message,
+    )
+    _append_log(task_id, "Продолжение")
+    return True, ""
+
+
+def _legacy_cancel(task_id, pid, state):
+    pids = _tree(pid) if pid else []
+    held = _held_load(task_id)
+    for item in held.get("pids") or []:
+        try:
+            item = int(item)
+        except (TypeError, ValueError):
+            continue
+        if item not in pids:
+            pids.append(item)
+    if not pids:
+        return False, "Выгрузка ещё идёт, но её процесс сейчас не виден. Повторите через несколько секунд."
+    copies = _open_copies(pids)
+    for item in pids:
+        _kill_pid(item, signal.SIGCONT)
+    for item in reversed(pids):
+        _kill_pid(item, signal.SIGTERM)
+    time.sleep(0.2)
+    for item in reversed(pids):
+        _kill_pid(item, signal.SIGKILL)
+    clear_control(task_id)
+    try:
+        _legacy_cleanup(task_id, pids, copies)
+    except Exception as exc:
+        _append_log(task_id, "Очистка после отмены: %s" % exc)
+    _held_clear(task_id)
+    try:
+        os.remove(pid_path(task_id))
+    except OSError:
+        pass
+    update_task_result(task_id, "cancel", "Отменено")
+    set_status(
+        running=False,
+        task_id=task_id,
+        db=(state or {}).get("db") or "",
+        percent=0,
+        phase="cancel",
+        message="Отменено",
+    )
+    _append_log(task_id, "Копирование отменено")
+    return True, ""
+
+
+def apply_control(task_id, action):
+    action = (action or "").strip().lower()
+    task_id = str(task_id or "")
+    if action not in ("pause", "resume", "cancel"):
+        return False, "Неизвестная команда"
+    if not task_id:
+        return False, "Задание сейчас не выполняется."
+    pid = find_worker(task_id)
+    fresh, state = _state_fresh(task_id)
+    held = _held_load(task_id)
+    if not state:
+        state = {}
+    if action == "resume" and (pid or held):
+        if pid and _worker_live(pid) and not held:
+            request_control(task_id, "resume")
+            return True, ""
+        return _legacy_resume(task_id, pid, state)
+    if not pid and not fresh:
+        return False, "Задание сейчас не выполняется."
+    if not pid:
+        return False, "Выгрузка ещё идёт, но её процесс сейчас не виден. Повторите через несколько секунд."
+    if _worker_live(pid) and not held:
+        request_control(task_id, action)
+        return True, ""
+    if action == "pause":
+        return _legacy_pause(task_id, pid, state)
+    return _legacy_cancel(task_id, pid, state)
 
 
 def signal_tree(proc, sig):

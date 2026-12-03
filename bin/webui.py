@@ -889,10 +889,10 @@ class H(BaseHTTPRequestHandler):
             if action not in ("pause", "resume", "cancel"):
                 self._send(200, {"ok": False, "msg": "Неизвестная команда"})
                 return
-            if not task_busy(tid):
-                self._send(200, {"ok": False, "msg": "Задание сейчас не выполняется."})
+            ok, msg = ask_control(tid, action)
+            if not ok:
+                self._send(200, {"ok": False, "msg": msg or "Задание сейчас не выполняется."})
                 return
-            jobs.request_control(tid, action)
             self._send(200, {"ok": True})
             return
         if path == "/api/backup":
@@ -1071,7 +1071,146 @@ class H(BaseHTTPRequestHandler):
         return
 
 
+def spawn_steer(user_name):
+    if os.geteuid() != 0:
+        return
+    import signal as signal_mod
+    folder = os.path.join(VAR, "run")
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        return
+    pidfile = os.path.join(folder, "steer.pid")
+    try:
+        old = int(open(pidfile, encoding="utf-8").read().strip() or "0")
+    except Exception:
+        old = 0
+    if old > 1 and old != os.getpid():
+        try:
+            os.kill(old, signal_mod.SIGTERM)
+        except OSError:
+            pass
+    try:
+        pid = os.fork()
+    except OSError:
+        return
+    if pid != 0:
+        sock = os.path.join(folder, "steer.sock")
+        for _ in range(50):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.02)
+        return
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    try:
+        with open(pidfile, "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+    except OSError:
+        pass
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, int(signal_mod.SIGTERM))
+    except Exception:
+        pass
+    try:
+        _steer_loop(user_name)
+    finally:
+        os._exit(0)
+
+
+def _steer_loop(user_name):
+    path = os.path.join(VAR, "run", "steer.sock")
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(path)
+    except OSError:
+        return
+    try:
+        user = pwd.getpwnam(user_name)
+        os.chown(path, 0, user.pw_gid)
+        os.chmod(path, 0o660)
+    except Exception:
+        try:
+            os.chmod(path, 0o666)
+        except OSError:
+            pass
+    srv.listen(4)
+    srv.settimeout(1.0)
+    while True:
+        if os.getppid() == 1:
+            break
+        try:
+            conn, _addr = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            conn.settimeout(30)
+            raw = b""
+            while b"\n" not in raw and len(raw) < 8000:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    break
+                raw += chunk
+            try:
+                data = json.loads(raw.decode("utf-8").split("\n", 1)[0] or "{}")
+            except Exception:
+                data = {}
+            try:
+                ok, msg = jobs.apply_control(data.get("id") or "", data.get("action") or "")
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            try:
+                conn.sendall(json.dumps({"ok": bool(ok), "msg": msg or ""}, ensure_ascii=False).encode("utf-8"))
+            except OSError:
+                pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def ask_control(task_id, action):
+    path = os.path.join(VAR, "run", "steer.sock")
+    if os.path.exists(path):
+        try:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(7200 if action == "cancel" else 60)
+            client.connect(path)
+            client.sendall(json.dumps({"id": task_id, "action": action}, ensure_ascii=False).encode("utf-8") + b"\n")
+            raw = b""
+            while len(raw) < 16000:
+                chunk = client.recv(1024)
+                if not chunk:
+                    break
+                raw += chunk
+            client.close()
+            data = json.loads(raw.decode("utf-8") or "{}")
+            return bool(data.get("ok")), data.get("msg") or ""
+        except Exception:
+            pass
+    try:
+        return jobs.apply_control(task_id, action)
+    except Exception as exc:
+        return False, str(exc)
+
+
 if __name__ == "__main__":
+    spawn_steer("OneCBackup")
     drop_root()
     os.makedirs(os.path.join(VAR, "logs"), exist_ok=True)
     threading.Thread(target=scheduler_loop, daemon=True).start()
