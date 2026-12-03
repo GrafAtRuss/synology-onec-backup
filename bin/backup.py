@@ -1478,11 +1478,11 @@ def backup_task(task):
     dest = os.path.join(folder, filename)
     out_path = os.path.join(VAR, "designer-%s.out" % re.sub(r"[^A-Za-z0-9_-]", "_", str(task.get("id") or "x")))
     name = task.get("name") or "Задание"
-    set_status(running=True, task_id=task.get("id"), percent=8, phase="start", message="Запуск платформы 1С")
+    set_status(running=True, task_id=task.get("id"), percent=8, phase="start", message="Закрытие сеансов базы")
     log("Выгрузка %s «%s»" % ("конфигурации" if config else "базы", name))
     release_sessions(task, binary)
     begun = time.time()
-    noted = [0]
+    noted = [-1]
 
     def _amount(size):
         if size >= 1024 ** 3:
@@ -1503,10 +1503,12 @@ def backup_task(task):
         else:
             message = "Выгрузка идёт %s. Платформа читает базу на сервере, файл копии появится ближе к концу." % clock
         set_status(running=True, task_id=task.get("id"), percent=min(90, 10 + elapsed // 60), phase="dump", message=message)
-        if elapsed - noted[0] >= 60:
+        if noted[0] < 0 or elapsed - noted[0] >= 30:
             noted[0] = elapsed
             log(message)
 
+    log("Конфигуратор выгружает базу. Это может занять долго: файл появится ближе к концу, ход пишется каждые 30 секунд.")
+    set_status(running=True, task_id=task.get("id"), percent=10, phase="dump", message="Выгрузка началась. Файл копии появится ближе к концу.")
     code, text = open_designer(task, binary, ["/DumpCfg" if config else "/DumpIB", dest, "/Out", out_path], out_path, 14400, tick, task.get("id"))
     if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
         if os.path.isfile(dest) and os.path.getsize(dest) < 64:
@@ -1611,7 +1613,7 @@ def restore_job(job):
     log("Восстановление %s из %s в %s" % ("конфигурации" if config else "базы", os.path.basename(src), where))
     unpacked = ""
     begun = time.time()
-    noted = [0]
+    noted = [-1]
     try:
         load = src
         if low.endswith(".dt.gz") or low.endswith(".cf.gz"):
@@ -1625,10 +1627,12 @@ def restore_job(job):
             clock = "%d с" % elapsed if elapsed < 60 else "%d мин" % (elapsed // 60)
             message = "Восстановление идёт %s. Платформа записывает данные в базу." % clock
             set_status(running=True, task_id=task_id, percent=min(90, 15 + elapsed // 60), phase="restore", message=message)
-            if elapsed - noted[0] >= 60:
+            if noted[0] < 0 or elapsed - noted[0] >= 30:
                 noted[0] = elapsed
                 log(message)
 
+        log("Платформа записывает данные в базу. Это может занять долго, ход пишется каждые 30 секунд.")
+        set_status(running=True, task_id=task_id, percent=25, phase="restore", message="Восстановление началось. Ход пишется в журнал.")
         extra = ["/LoadCfg", load, "/UpdateDBCfg", "/Out", out_path] if config else ["/RestoreIB", load, "/Out", out_path]
         code, text = open_designer(job, binary, extra, out_path, 14400, tick, task_id)
         if code != 0:

@@ -380,6 +380,12 @@ function taskState(t){
   return "never";
 }
 function stateTitle(t){
+  const job = ((live && live.jobs) || []).find(j => String(j.task_id)===String(t.id));
+  if (job && job.running) {
+    const msg = String(job.message || "").trim();
+    if (msg) return msg.length > 90 ? msg.slice(0, 90) + "…" : msg;
+    return "Выполняется";
+  }
   const s = taskState(t);
   if (s==="run") return "Выполняется";
   if (s==="ok") return "Готово без ошибок" + (t.last_run ? ", "+t.last_run : "");
@@ -412,10 +418,10 @@ function showTask(id){
     '<button class="btn" onclick="runNow(\''+esc(t.id)+'\')">Резервировать сейчас</button>'+
     '<button class="btn sec" onclick="editTask()">Изменить</button>'+
     '<button class="btn sec" onclick="openRestore()">Восстановить</button>'+
-    '<button class="btn sec" onclick="deleteTask()">Удалить</button></div>'+
-    '<div class="prog" id="prog" style="display:none"><div class="prog-top"><span id="progMsg">Ожидание</span><b id="progPct">0%</b></div><div class="prog-track"><div class="prog-bar" id="progBar"></div></div></div></div></div>'+
+    '<button class="btn sec" onclick="deleteTask()">Удалить</button></div></div></div>'+
     '<div class="grid"><div class="card"><h3>'+(t.object==="config"?"Конфигурация":"База")+'</h3><div class="pad kv"><div>Платформа</div><div>'+esc(platLabel(t.platform_id))+'</div><div>'+(t.object==="config"?"Конфигурация":"База")+'</div><div>'+esc(where)+'</div><div>Пользователь</div><div>'+esc(t.user||"—")+'</div></div></div>'+
     '<div class="card"><h3>Куда</h3><div class="pad kv"><div>Папка</div><div>'+esc(t.nas_dir||"—")+'</div><div>Расписание</div><div>'+esc(schedText(t))+'</div><div>Ротация</div><div>'+esc(rotText(t))+'</div></div></div></div>'+
+    '<div class="prog" id="prog"'+(taskState(t)==="run" ? "" : ' style="display:none"')+'><div class="prog-top"><span id="progMsg">'+(taskState(t)==="run" ? "Выполняется. Ход пишется в журнал ниже." : "Ожидание")+'</span><b id="progPct"></b></div><div class="prog-track"><div class="prog-bar'+(taskState(t)==="run" ? " work" : "")+'" id="progBar"></div></div></div>'+
     '<pre class="log" id="log">Загрузка журнала…</pre>';
   api("/api/logs?id="+encodeURIComponent(id)).then(d => { const n=document.getElementById("log"); if(n) n.textContent = d.logs || "Журнал этого задания пуст."; }).catch(()=>{});
   refreshProgress();
@@ -1090,24 +1096,32 @@ async function refreshProgress(){
     renderList();
     if (!selected) return;
     const box = document.getElementById("prog");
-    if (!box) return;
+    const task = tasks.find(t => String(t.id)===String(selected));
     const job = jobs.find(j => String(j.task_id)===String(selected));
-    if (!job) { box.style.display = "none"; return; }
-    const fresh = (Date.now()/1000 - (job.updated || 0)) < 1200;
-    if (job.running || fresh) {
-      const logs = await api("/api/logs?id="+encodeURIComponent(selected));
-      const n = document.getElementById("log");
-      if (n && logs.logs) { n.textContent = logs.logs; n.scrollTop = n.scrollHeight; }
+    const running = (job && job.running) || (task && task.last_status==="run");
+    if (running) {
+      try {
+        const logs = await api("/api/logs?id="+encodeURIComponent(selected));
+        const n = document.getElementById("log");
+        if (n && logs.logs) { n.textContent = logs.logs; n.scrollTop = n.scrollHeight; }
+      } catch (err) {}
     }
-    if (!job.running && !fresh) { box.style.display = "none"; return; }
+    if (!box) return;
+    const fresh = job && (Date.now()/1000 - (job.updated || 0)) < 1200;
+    if (!running && !fresh) { box.style.display = "none"; return; }
     box.style.display = "block";
-    const pct = Math.max(0, Math.min(100, Number(job.percent)||0));
+    const pct = Math.max(0, Math.min(100, Number(job && job.percent)||0));
     const bar = document.getElementById("progBar");
-    const moving = job.running && (job.phase==="dump" || job.phase==="restore" || job.phase==="archive");
-    bar.className = "prog-bar" + (job.phase==="error" ? " err" : (!job.running ? " ok" : (moving ? " work" : "")));
-    bar.style.width = moving ? "100%" : (pct+"%");
-    document.getElementById("progPct").textContent = moving ? "" : (pct+"%");
-    document.getElementById("progMsg").textContent = job.message || (job.running ? "Выполняется" : "Готово");
+    const phase = (job && job.phase) || "";
+    const moving = !!running && (phase==="dump" || phase==="restore" || phase==="archive" || phase==="start" || !phase);
+    if (bar) {
+      bar.className = "prog-bar" + (phase==="error" ? " err" : (!running ? " ok" : (moving ? " work" : "")));
+      bar.style.width = moving ? "100%" : (pct+"%");
+    }
+    const pctNode = document.getElementById("progPct");
+    if (pctNode) pctNode.textContent = moving ? "" : (pct+"%");
+    const msgNode = document.getElementById("progMsg");
+    if (msgNode) msgNode.textContent = (job && job.message) || (running ? "Выполняется. Ход пишется в журнал ниже." : "Готово");
   } catch(e) {}
 }
 function openLicense(){
