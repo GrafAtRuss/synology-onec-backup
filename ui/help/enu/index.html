@@ -4,6 +4,17 @@
 <body>
 <h1>Synology 1C Enterprise Backup & Restore</h1>
 <p>The package saves a 1C infobase together with its data into a .dt file on the NAS and can restore it. Use the contents on the left.</p>
-<p><a href="before.html">Before you start</a> · <a href="platforms.html">Platform</a> · <a href="task.html">Task</a> · <a href="restore.html">Restore</a> · <a href="license.html">License</a></p>
+<p><a href="before.html">Before you start</a> · <a href="platforms.html">Platform</a> · <a href="task.html">Task</a> · <a href="restore.html">Restore</a> · <a href="license.html">License</a> · <a href="eula.html">Agreement</a> · <a href="privacy.html">Privacy</a></p>
+<h2 id="req">Requirements</h2>
+<p>Backup and restore of 1C:Enterprise 8.3 infobases and configurations. A database is stored as .dt.gz, a configuration as .cf.gz. A copy can be loaded onto another server and another platform. One task is one database or one configuration. Pause and cancel are included. Without a license, one task is allowed.</p>
+<p>Minimum: DSM 7.2 or newer, 64-bit CPU, Python 3, and a 1C Linux platform of the same architecture as the NAS. Designer runs on the NAS, so allow at least 2 GB of free memory, 4 GB is better, plus room for the platform and the archives, and a path to the 1C server or the file infobase.</p>
+<h2>Architectures</h2>
+<p>x86_64 architectures: geminilake, geminilakenk, apollolake, braswell, avoton, denverton, broadwell, broadwellnk, broadwellntbap, grantley, purley, epyc7002, r1000, r1000nk, v1000, v1000nk, kvmx64 (Virtual DSM), dockerx64 (Docker DSM). aarch64 architectures: rtd1296, rtd1619b, armada37xx.</p>
+<p>32-bit platforms (armada38x, alpine, monaco, evansport) and PowerPC are not supported.</p>
+<h2>Models</h2>
+<p>Models of these architectures, not only the ones used in testing: DS425+, DS225+, FS200T, DS224+, DS423+, DS220+, DS420+, DS720+, DS920+, DS1520+, DVA1622, DS218+, DS418play, DS718+, DS918+, DS1019+, DS620slim, DS916+, DS716+, DS216+, DS416play, DS1817+, DS1517+, RS1219+, RS818+, DS1618+, DS1819+, DS2419+, RS820+, RS2418+, RS2818RP+, DVA3219, DVA3221, DS3617xs, RS3617xs+, RS18017xs+, RS4017xs+, DS3018xs, RS1619xs+, FS1018, FS3400, FS2017, SA3200D, SA3400D, FS3017, FS6400, SA6400, HD6500, DS923+, DS723+, DS725+, DS1522+, RS422+, DS1621+, DS1821+, DS2422+, RS1221+, RS822+, RS2421+, RS2821RP+, DS1823xs+, RS2423+, FS2500, DS925+, DS1525+, DS1825+, Virtual DSM, Docker DSM, DS420j, DS220j, DS418, DS418j, DS218, DS218play, DS118, RS819, DS223, DS223j, DS423, DS224, DS124, DS120j, DS119j, and other models of the listed architectures when DSM 7.2 or newer is installed.</p>
+<p>Tested on DS425+ (geminilake). The same build installs on DS418play and the other listed models. aarch64 needs the 1C Linux ARM platform, x86_64 needs the x86_64 platform. Server-name substitution without DNS uses a built-in module on x86_64 and a fallback on aarch64.</p>
+<p><a href="eula.html">End-user license agreement</a> · <a href="privacy.html">Privacy policy</a>. The same texts are stored in the package under ui/legal.</p>
+
 <script src="../nav.js"></script>
 </body></html>
