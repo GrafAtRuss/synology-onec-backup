@@ -1400,6 +1400,13 @@ def _talking(pid):
     return False
 
 
+# Большая база читается на сервере много часов, файл .dt появляется только в конце.
+# Прежние 4 часа обрывали ещё живую выгрузку. Молчащую платформу по-прежнему
+# останавливает счётчик тишины (~90 с). Семь суток — только если связи так и нет,
+# а файл копии не растёт.
+_DESIGNER_LIMIT = 7 * 24 * 3600
+
+
 def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, fallback="", progress_path=""):
     try:
         os.remove(out_path)
@@ -1419,6 +1426,8 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
             stdout=err_handle, stderr=subprocess.STDOUT, start_new_session=True)
         started = time.time()
         quiet = 0
+        seen_out = 0
+        seen_prog = 0
         while True:
             held = gate(task_id, proc)
             if held:
@@ -1432,6 +1441,12 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
                 return code, combined_text(out_path, err_path)
             out_size = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
             prog_size = os.path.getsize(progress_path) if progress_path and os.path.isfile(progress_path) else 0
+            if out_size > seen_out:
+                seen_out = out_size
+                started = time.time()
+            if prog_size > seen_prog:
+                seen_prog = prog_size
+                started = time.time()
             if out_size or prog_size or _talking(proc.pid):
                 quiet = 0
             else:
@@ -1441,6 +1456,7 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
                 err_handle.flush()
                 return 125, combined_text(out_path, err_path) or "Конфигуратор не начал выгрузку"
             if time.time() - started > timeout:
+                log("Платформа 1С работает дольше %d ч, а файл копии не растёт. Останавливаю." % max(1, int(timeout // 3600)))
                 _stop_group(proc)
                 err_handle.flush()
                 return 124, combined_text(out_path, err_path) or "Превышено время ожидания платформы 1С"
@@ -1506,7 +1522,7 @@ def human_1c(text, code):
     if code == 125:
         return "Конфигуратор не начал выгрузку базы. Повторите запуск."
     if code == 124:
-        return "База не ответила за отведённое время."
+        return "Платформа 1С работала дольше семи суток без готового файла и была остановлена. Запустите задание ещё раз."
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     if lines:
         return lines[-1][:400]
@@ -2225,7 +2241,7 @@ def backup_task(task):
     log("Конфигуратор выгружает базу. Это может занять долго: файл появится ближе к концу, ход пишется каждые 30 секунд.")
     set_status(running=True, task_id=task.get("id"), percent=10, phase="dump", message="Выгрузка началась. Файл копии появится ближе к концу.")
     try:
-        code, text = open_designer(task, binary, ["/DumpCfg" if config else "/DumpIB", dest, "/Out", out_path], out_path, 14400, tick, task.get("id"))
+        code, text = open_designer(task, binary, ["/DumpCfg" if config else "/DumpIB", dest, "/Out", out_path], out_path, _DESIGNER_LIMIT, tick, task.get("id"))
         if code != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 64:
             if os.path.isfile(dest) and os.path.getsize(dest) < 64:
                 os.remove(dest)
@@ -2378,7 +2394,7 @@ def restore_job(job):
         log("Платформа записывает данные в базу. Это может занять долго, ход пишется каждые 30 секунд.")
         set_status(running=True, task_id=task_id, percent=25, phase="restore", message="Восстановление началось. Ход пишется в журнал.")
         extra = ["/LoadCfg", load, "/UpdateDBCfg", "/Out", out_path] if config else ["/RestoreIB", load, "/Out", out_path]
-        code, text = open_designer(job, binary, extra, out_path, 14400, tick, task_id)
+        code, text = open_designer(job, binary, extra, out_path, _DESIGNER_LIMIT, tick, task_id)
         if code != 0:
             raise RuntimeError(human_1c(text, code))
         log("Восстановление завершено")
