@@ -27,6 +27,7 @@ _job_id = ""
 _pause_note = "На паузе"
 _paused_total = 0.0
 _control_off = False
+_designer_link = {"on": False}
 
 
 def task_log_path(task_id):
@@ -1227,6 +1228,8 @@ def iter_designer_cmds(task, binary, extra):
 
 def _retryable_designer(code, text):
     if code in (125,):
+        if "не открыл сеанс" in (text or ""):
+            return False
         return True
     if _login_rejected(text):
         return True
@@ -1382,29 +1385,171 @@ def _stop_group(proc):
             pass
 
 
-def _talking(pid):
+def _mem_mb():
+    total = avail = 0
     try:
-        raw = open("/proc/%s/net/tcp" % pid, encoding="utf-8", errors="replace").read()
+        handle = open("/proc/meminfo", encoding="utf-8", errors="replace")
     except OSError:
-        return False
-    for line in raw.splitlines()[1:]:
+        return 0, 0
+    try:
+        for line in handle:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            try:
+                kb = int(parts[1])
+            except ValueError:
+                continue
+            if parts[0] == "MemTotal:":
+                total = kb // 1024
+            elif parts[0] == "MemAvailable:":
+                avail = kb // 1024
+    finally:
+        handle.close()
+    return total, avail
+
+
+def _low_memory_note():
+    total, avail = _mem_mb()
+    if not total or avail >= 1536:
+        return ""
+    return (
+        " На NAS свободно %d МБ из %d МБ. Конфигуратор работает на NAS и для чтения базы нужно около 2 ГБ свободных, лучше 4 ГБ."
+        % (avail, total)
+    )
+
+
+def _proc_tree(pid):
+    try:
+        root = int(pid)
+    except (TypeError, ValueError):
+        return []
+    found = {root}
+    for _round in range(6):
+        grew = False
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            break
+        for name in names:
+            if not name.isdigit():
+                continue
+            item = int(name)
+            if item in found:
+                continue
+            try:
+                raw = open("/proc/%s/stat" % name, "rb").read()
+            except OSError:
+                continue
+            cut = raw.rfind(b")")
+            if cut < 0:
+                continue
+            fields = raw[cut + 2:].split()
+            if len(fields) < 2:
+                continue
+            try:
+                ppid = int(fields[1])
+            except ValueError:
+                continue
+            if ppid in found:
+                found.add(item)
+                grew = True
+        if not grew:
+            break
+    return list(found)
+
+
+def _socket_inodes(pid):
+    inodes = set()
+    folder = "/proc/%s/fd" % pid
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return inodes
+    for name in names:
+        try:
+            target = os.readlink("%s/%s" % (folder, name))
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            inodes.add(target[8:-1])
+    return inodes
+
+
+def _tcp_rows(text):
+    rows = []
+    for line in (text or "").splitlines()[1:]:
         parts = line.split()
-        if len(parts) < 4 or parts[3] != "01":
+        if len(parts) < 10 or ":" not in parts[2]:
             continue
-        remote = parts[2]
-        if ":" not in remote:
-            continue
-        ip_hex = remote.split(":", 1)[0]
-        if ip_hex not in ("00000000", "0100007F"):
+        rows.append((parts[3], parts[2].split(":", 1)[0], parts[9]))
+    return rows
+
+
+def _v4_of_hex(ip_hex):
+    if len(ip_hex) != 8:
+        return ""
+    try:
+        raw = binascii.unhexlify(ip_hex)
+    except (binascii.Error, ValueError):
+        return ""
+    return "%d.%d.%d.%d" % (raw[3], raw[2], raw[1], raw[0])
+
+
+def _remote_is_peer(ip_hex, peer, v6=False):
+    if not v6:
+        if ip_hex in ("00000000", "0100007F"):
+            return False
+        if not peer:
             return True
+        return _v4_of_hex(ip_hex) == peer
+    low = (ip_hex or "").lower()
+    if low in (
+        "00000000000000000000000000000000",
+        "00000000000000000000000001000000",
+        "0000000000000000ffff00000100007f",
+    ):
+        return False
+    mapped = _v4_of_hex(low[-8:]) if len(low) == 32 else ""
+    if mapped in ("", "0.0.0.0", "127.0.0.1"):
+        return not peer
+    if not peer:
+        return True
+    return mapped == peer
+
+
+def _talking(pid, peer=""):
+    """Сокеты этого процесса и его детей, не вся таблица соединений NAS.
+
+    /proc/<pid>/net/tcp — сетевое пространство целиком. Браузер DSM и шары
+    тоже в состоянии ESTABLISHED, поэтому прежняя проверка не останавливала
+    зависший конфигуратор сутками.
+    """
+    inodes = set()
+    for item in _proc_tree(pid):
+        inodes.update(_socket_inodes(item))
+    if not inodes:
+        return False
+    peer = (peer or "").strip()
+    for name, v6 in (("tcp", False), ("tcp6", True)):
+        try:
+            raw = open("/proc/net/%s" % name, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for state, ip_hex, inode in _tcp_rows(raw):
+            if state != "01" or inode not in inodes:
+                continue
+            if _remote_is_peer(ip_hex, peer, v6):
+                return True
     return False
 
 
-# Большая база читается на сервере много часов, файл .dt появляется только в конце.
-# Прежние 4 часа обрывали ещё живую выгрузку. Молчащую платформу по-прежнему
-# останавливает счётчик тишины (~90 с). Семь суток — только если связи так и нет,
-# а файл копии не растёт.
+# Большая база читается на сервере много часов, файл .dt появляется только в конце,
+# и всё это время в кластере виден сеанс «Конфигуратор». Нет сеанса и файл не растёт —
+# это не чтение базы. Ждать семь суток в таком состоянии нельзя: на NAS почти всегда
+# есть чужие TCP-соединения, и по ним нельзя решать, что платформа работает.
 _DESIGNER_LIMIT = 7 * 24 * 3600
+_QUIET_LIMIT = 180
 
 
 def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, fallback="", progress_path=""):
@@ -1428,6 +1573,7 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
         quiet = 0
         seen_out = 0
         seen_prog = 0
+        _designer_link["on"] = False
         while True:
             held = gate(task_id, proc)
             if held:
@@ -1441,20 +1587,26 @@ def _designer_once(cmd, binary, out_path, timeout, on_tick, task_id, host_map, f
                 return code, combined_text(out_path, err_path)
             out_size = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
             prog_size = os.path.getsize(progress_path) if progress_path and os.path.isfile(progress_path) else 0
+            growing = out_size > seen_out or prog_size > seen_prog
             if out_size > seen_out:
                 seen_out = out_size
                 started = time.time()
             if prog_size > seen_prog:
                 seen_prog = prog_size
                 started = time.time()
-            if out_size or prog_size or _talking(proc.pid):
+            linked = _talking(proc.pid, fallback)
+            _designer_link["on"] = bool(linked)
+            # Файловая база читается локально и сокета к серверу не имеет.
+            # Для серверной молчание — это отсутствие сокета именно к серверу 1С.
+            if growing or linked or not fallback:
                 quiet = 0
             else:
                 quiet += 2
-            if quiet >= 90:
+            if fallback and quiet >= _QUIET_LIMIT:
+                log("Конфигуратор не открыл сеанс на сервере 1С, файл копии не растёт. Останавливаю.")
                 _stop_group(proc)
                 err_handle.flush()
-                return 125, combined_text(out_path, err_path) or "Конфигуратор не начал выгрузку"
+                return 125, "Конфигуратор не открыл сеанс на сервере 1С, файл копии не создан." + _low_memory_note()
             if time.time() - started > timeout:
                 log("Платформа 1С работает дольше %d ч, а файл копии не растёт. Останавливаю." % max(1, int(timeout // 3600)))
                 _stop_group(proc)
@@ -1520,6 +1672,10 @@ def human_1c(text, code):
             return "Сервер 1С представляется именем %s, а такой записи в DNS нет." % names[0]
         return "Не удалось разрешить имя сервера 1С. Укажите его IP-адрес."
     if code == 125:
+        specific = (raw or "").strip()
+        if "не открыл сеанс" in specific:
+            lines = [line.strip() for line in specific.splitlines() if line.strip()]
+            return lines[-1][:400]
         return "Конфигуратор не начал выгрузку базы. Повторите запуск."
     if code == 124:
         return "Платформа 1С работала дольше семи суток без готового файла и была остановлена. Запустите задание ещё раз."
@@ -2214,6 +2370,17 @@ def backup_task(task):
     release_sessions(task, binary)
     begun = time.time()
     noted = [-1]
+    total_mb, avail_mb = _mem_mb()
+    if total_mb and avail_mb < 1536:
+        log(
+            "Свободно %d МБ из %d МБ. Конфигуратор запускается на NAS. Чтобы читать базу, нужно около 2 ГБ свободных, лучше 4 ГБ. Пока в кластере нет сеанса «Конфигуратор», файл копии не появится."
+            % (avail_mb, total_mb)
+        )
+    if total_mb and avail_mb < 400:
+        raise RuntimeError(
+            "На NAS свободно %d МБ из %d МБ. Этого мало, чтобы конфигуратор прочитал базу: нужно около 2 ГБ свободных. Задание остановлено до запуска, файл копии не создавался."
+            % (avail_mb, total_mb)
+        )
 
     def _amount(size):
         if size >= 1024 ** 3:
@@ -2229,11 +2396,20 @@ def backup_task(task):
         clock = "%d с" % elapsed if elapsed < 60 else "%d мин" % (elapsed // 60)
         size = os.path.getsize(dest) if os.path.isfile(dest) else 0
         amount = _amount(size)
+        server = (task.get("ib_kind") or "server") != "file"
         if amount:
             message = "Выгрузка идёт %s. Файл копии уже %s и растёт." % (clock, amount)
+            percent = min(90, 45 + min(40, size // (64 * 1024 * 1024)))
+        elif server and not _designer_link.get("on"):
+            message = "Выгрузка идёт %s. Сеанса «Конфигуратор» на сервере ещё нет, база не читается." % clock
+            percent = 12
+        elif server:
+            message = "Выгрузка идёт %s. Сеанс на сервере есть, файл копии появится ближе к концу." % clock
+            percent = 22
         else:
-            message = "Выгрузка идёт %s. Платформа читает базу на сервере, файл копии появится ближе к концу." % clock
-        set_status(running=True, task_id=task.get("id"), percent=min(90, 10 + elapsed // 60), phase="dump", message=message)
+            message = "Выгрузка идёт %s. Платформа читает базу, файл копии появится ближе к концу." % clock
+            percent = min(40, 15 + elapsed // 120)
+        set_status(running=True, task_id=task.get("id"), percent=percent, phase="dump", message=message)
         if noted[0] < 0 or elapsed - noted[0] >= 30:
             noted[0] = elapsed
             log(message)

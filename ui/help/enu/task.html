@@ -10,6 +10,7 @@
 <li><b>Schedule</b> and <b>rotation</b>.</li>
 </ol>
 <p>To move tasks, copy the backup folder to another NAS and press <b>Connect folder</b>. Ready archives are listed in the task file, so restore is available immediately.</p>
+<p>A server infobase is read by Designer running on the NAS. While that runs, the cluster must show a session whose application is Designer. Until that session exists, the server is not being read and the copy file does not appear: the file is written near the end of an open session. If the session never opens, the task stops after a few minutes instead of waiting for days. Designer needs about 2 GB of free memory, not merely 2 GB installed. 4 GB is better.</p>
 <p><a href="index.html">Overview</a> · <a href="restore.html">Restore</a></p>
 <script src="../nav.js"></script>
 </body></html>
